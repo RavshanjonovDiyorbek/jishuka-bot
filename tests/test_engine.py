@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 from ai_engine import JishukaEngine
+from ai_engine.gemini_client import build_system_prompt
 from ai_engine.nlp import extract_facts
 
 
@@ -115,6 +116,64 @@ class JishukaEngineTests(unittest.TestCase):
             self.assertEqual(history[-1]["intent"], "greeting")
         finally:
             hybrid.close()
+
+    def test_owner_love_prompt(self) -> None:
+        owner_prompt = build_system_prompt("Diyorbek", "Eng yaqin do'st", 90, "Samimiy", {}, is_owner=True)
+        guest_prompt = build_system_prompt("Mehmon", "Yangi tanish", 10, "Sho'x", {}, is_owner=False)
+        self.assertIn("MAXSUS MUNOSABAT", owner_prompt)
+        self.assertIn("sevgiling", owner_prompt)
+        self.assertNotIn("MAXSUS MUNOSABAT", guest_prompt)
+
+        owner_engine = JishukaEngine(os.path.join(self.tmp_dir, "owner.db"), owner_ids={8822727448})
+        try:
+            prof_owner = owner_engine.get_profile(8822727448, "Diyorbek")
+            prof_other = owner_engine.get_profile(12345, "Mehmon")
+            self.assertTrue(prof_owner["is_owner"])
+            self.assertFalse(prof_other["is_owner"])
+        finally:
+            owner_engine.close()
+
+    def test_multimodal_reply_media(self) -> None:
+        captured: dict[str, object] = {}
+
+        class MediaStubGemini:
+            model = "gemini-3.5-flash-lite"
+
+            def generate_reply(
+                self,
+                system_prompt: str,
+                history: list[dict],
+                user_text: str,
+                media_bytes: bytes | None = None,
+                media_mime: str | None = None,
+            ) -> str:
+                captured["bytes"] = media_bytes
+                captured["mime"] = media_mime
+                return "Voy, juda chiroyli rasm ekan!"
+
+        media_eng = JishukaEngine(os.path.join(self.tmp_dir, "media.db"))
+        try:
+            media_eng.gemini = MediaStubGemini()  # type: ignore[assignment]
+            reply = media_eng.reply_media(10, "Ali", b"fake-jpeg", "image/jpeg", caption="qara")
+            self.assertEqual(reply, "Voy, juda chiroyli rasm ekan!")
+            self.assertEqual(captured["bytes"], b"fake-jpeg")
+            self.assertEqual(captured["mime"], "image/jpeg")
+            history = media_eng.memory.get_recent_messages(10, limit=2)
+            self.assertEqual(history[0]["text"], "[Rasm] qara")
+            self.assertEqual(history[1]["intent"], "gemini_media")
+        finally:
+            media_eng.close()
+
+    def test_stats_and_user_ids(self) -> None:
+        self.engine.reply(101, "U1", "salom")
+        self.engine.reply(102, "U2", "qalesan")
+        stats = self.engine.get_stats()
+        self.assertGreaterEqual(stats["total_users"], 2)
+        self.assertGreaterEqual(stats["total_messages"], 4)
+        self.assertEqual(stats["db_backend"], "SQLite")
+        uids = self.engine.get_all_user_ids()
+        self.assertIn(101, uids)
+        self.assertIn(102, uids)
 
 
 if __name__ == "__main__":

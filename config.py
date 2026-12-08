@@ -32,6 +32,7 @@ class Config:
     bot_token: str
     admin_ids: set[int]
     db_path: str
+    database_url: str
     gemini_api_key: str
     gemini_model: str
     port: int | None
@@ -43,6 +44,7 @@ def load_config() -> Config:
         bot_token=os.getenv("BOT_TOKEN", "").strip(),
         admin_ids=_parse_admin_ids(os.getenv("ADMIN_IDS", "")),
         db_path=os.getenv("DB_PATH", "data/jishuka.db").strip() or "data/jishuka.db",
+        database_url=os.getenv("DATABASE_URL", "").strip(),
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
         port=_parse_port(os.getenv("PORT", "")),

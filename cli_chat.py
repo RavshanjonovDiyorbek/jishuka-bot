@@ -12,6 +12,8 @@ def main() -> None:
         cfg.db_path,
         gemini_api_key=cfg.gemini_api_key,
         gemini_model=cfg.gemini_model,
+        database_url=cfg.database_url,
+        owner_ids=cfg.admin_ids,
     )
     user_id = 1001
     tg_name = "Mehmon"

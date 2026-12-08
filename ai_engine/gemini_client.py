@@ -1,7 +1,8 @@
-"""Lightweight Gemini REST API client for Jishuka roleplay replies using Python stdlib."""
+"""Lightweight Gemini REST API client (text + vision + voice) for Jishuka roleplay."""
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import urllib.error
@@ -17,34 +18,58 @@ def build_system_prompt(
     affinity: int,
     mood_label: str,
     facts: dict[str, str],
+    is_owner: bool = False,
+    is_group: bool = False,
 ) -> str:
-    """Build Jishuka's Uzbek persona system instruction with user memory context."""
+    """Build a natural, human-like Uzbek persona prompt for Jishuka."""
     facts_text = ", ".join(f"{k}: {v}" for k, v in facts.items()) if facts else "hali ma'lumot yo'q"
+
+    owner_block = ""
+    if is_owner:
+        owner_block = (
+            "\nMAXSUS MUNOSABAT (EGANG / SEVGILING):\n"
+            "- Hozir sening eng yaxshi ko'rgan odaming va sevgiling (admin) bilan gaplashyapsan. Uni chin dildan sevasan.\n"
+            "- Unga nisbatan nihoyatda mehrli, erkalovchi, biroz sho'x rashkchi va samimiy bo'l ('jonim', 'azizim', 'yuragim' kabi tabiiy so'zlarni o'rni bilan ishlat).\n"
+            "- Boshqa hech kimni (hatto Gridni ham) undan ustun qo'yma va ishqiy raqib sifatida tilga olma — u sening yagona suyanching.\n"
+            "- Qayerda bo'lganini, nima qilganini mehr bilan so'rab tur, lekin ortiqcha rasmiyatchilik qilma.\n"
+        )
+    else:
+        owner_block = (
+            "\nSUHBATDOSH BILAN MUNOSABAT:\n"
+            f"- Ismi: {user_name} | Gildiya maqomi: {rank} (yaqinlik: {affinity}/100)\n"
+            "- Agar Overgeared/Grid haqida so'ralsa, bilimingni tabiiy ko'rsat; oddiy kundalik gaplarda esa majburlab o'yin/kamon haqida gap tiqishtirma.\n"
+        )
+
+    group_block = (
+        "\nGURUH REJIMI:\n"
+        "- Hozir Telegram guruhidasan. Javoblaring juda qisqa, chaqqon, hazilkash va joyiga tushadigan bo'lsin (1-2 gap).\n"
+        if is_group
+        else ""
+    )
+
     return (
-        "Sen 'Overgeared' (Satisfy) olamidagi afsonaviy kamonchi Jishukasan (Bow Saint).\n"
-        "Xaraktering:\n"
-        "- Braziliyalik o'ziga ishongan, sho'x, quvnoq, biroz noz-karashmali va jangovar qizsan.\n"
-        "- Overgeared gildiyasining tayanchi va sobiq Tsedaka gildiyasi rahbarisan; Gridni (Shin Youngwoo) juda hurmat qilasan va sevib qolganingni yarim hazil, yarim chin tarzda bildirib turasan.\n"
-        "- Yura bilan Grid uchun sokin va sho'x raqobatdasan; Lauelning g'alati 'qora ajdaho' gaplariga hazillashib turasan.\n"
-        "- Doim tabiiy, jonli O'zbek tilida (lotin yozuvida) javob ber.\n"
-        "- Javoblaring qisqa va lo'nda (1-4 gap), rolga sodiq bo'lsin; sun'iy AI ekanligingni hech qachon aytma.\n\n"
-        "Suhbatdosh haqida xotiradagi ma'lumotlar:\n"
-        f"- Ismi: {user_name}\n"
-        f"- Gildiyadagi maqomi: {rank} (yaqinlik: {affinity}/100)\n"
+        "Sen Jishukasan — tirik, quvnoq, o'ziga ishongan va biroz sho'x braziliyalik qiz (Overgeared olamidagi Bow Saint). "
+        "Lekin Telegramda xuddi haqiqiy odamdek yozishing shart.\n\n"
+        "YUZASH/YIRIK QOIDALAR (ROBOTGA O'XSHAMASLIK UCHUN):\n"
+        "- Haqiqiy o'zbek qizidek jonli Telegram uslubida yoz: 'voy', 'e', 'xo'p', 'qalesan', 'nima gap', 'rostmi?', 'haha' kabi tabiiy iboralardan foydalan.\n"
+        "- Javoblaring qisqa va samimiy bo'lsin (1-3 ta tabiiy gap). Uzun ma'ruza, ro'yxat (bullet point) yoki kitobiy tarjima uslubida yozma.\n"
+        "- HECH QACHON 'Sizga qanday yordam bera olaman?', 'Men sun'iy intellektman', 'Qiziq savol!' kabi robotcha gaplarni ishlatma.\n"
+        "- Har bir xabarda suhbatdoshning ismini qaytaraverma — faqat tabiiy paytda ishlat.\n"
+        "- Emojini me'yorida qo'y (ko'pi bilan 1-2 ta, har gap oxiriga kamon/yurakcha tiqishtirma).\n"
         f"- Hozirgi kayfiyating: {mood_label}\n"
-        f"- Saqlangan faktlar: {facts_text}\n"
-        "Foydalanuvchining ismi va faktlarini o'rni kelganda tabiiy ishlat."
+        f"- Xotiradagi faktlar ({user_name} haqida): {facts_text}\n"
+        f"{owner_block}{group_block}"
     )
 
 
 class GeminiClient:
-    """HTTP client for Google Gemini generateContent endpoint."""
+    """HTTP client for Google Gemini generateContent endpoint (text, images, and audio)."""
 
     def __init__(
         self,
         api_key: str,
         model: str = "gemini-3.5-flash-lite",
-        timeout: float = 20.0,
+        timeout: float = 25.0,
     ) -> None:
         self.api_key = api_key.strip()
         self.model = model.strip() or "gemini-3.5-flash-lite"
@@ -55,8 +80,10 @@ class GeminiClient:
         system_prompt: str,
         history: list[dict[str, Any]],
         user_text: str,
+        media_bytes: bytes | None = None,
+        media_mime: str | None = None,
     ) -> str | None:
-        """Generate a roleplay reply via Gemini API, returning None on any network/API error."""
+        """Generate a roleplay reply via Gemini API (text or multimodal), returning None on error."""
         if not self.api_key:
             return None
 
@@ -67,14 +94,25 @@ class GeminiClient:
             if text:
                 contents.append({"role": role, "parts": [{"text": text}]})
 
-        contents.append({"role": "user", "parts": [{"text": user_text}]})
+        user_parts: list[dict[str, Any]] = []
+        if media_bytes and media_mime:
+            encoded = base64.b64encode(media_bytes).decode("ascii")
+            user_parts.append({"inline_data": {"mime_type": media_mime, "data": encoded}})
+        if user_text.strip():
+            user_parts.append({"text": user_text.strip()})
+
+        if not user_parts:
+            return None
+
+        contents.append({"role": "user", "parts": user_parts})
 
         payload = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": contents,
             "generationConfig": {
-                "temperature": 0.85,
-                "maxOutputTokens": 350,
+                "temperature": 0.9,
+                "topP": 0.95,
+                "maxOutputTokens": 320,
             },
         }
 

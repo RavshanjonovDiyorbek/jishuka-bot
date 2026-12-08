@@ -28,10 +28,13 @@ class JishukaEngine:
         db_path: str = "data/jishuka.db",
         gemini_api_key: str = "",
         gemini_model: str = "gemini-3.5-flash-lite",
+        database_url: str = "",
+        owner_ids: set[int] | None = None,
     ) -> None:
-        self.memory = MemoryStore(db_path)
+        self.memory = MemoryStore(db_path, database_url=database_url)
         self.index = TfidfIndex()
         self._learned_map: dict[str, str] = {}
+        self.owner_ids: set[int] = set(owner_ids) if owner_ids else set()
         self.gemini: GeminiClient | None = (
             GeminiClient(gemini_api_key, gemini_model) if gemini_api_key.strip() else None
         )
@@ -174,10 +177,11 @@ class JishukaEngine:
                 return "deny"
         return None
 
-    def reply(self, user_id: int, tg_name: str, text: str) -> str:
+    def reply(self, user_id: int, tg_name: str, text: str, is_group: bool = False) -> str:
         """Process a user message, update memory/mood/affinity, and return Jishuka's reply."""
         user = self.memory.get_or_create_user(user_id, tg_name)
         facts = self.memory.get_facts(user_id)
+        is_owner = user_id in self.owner_ids
 
         # 1. Extract & store new facts
         extracted = extract_facts(text)
@@ -222,6 +226,8 @@ class JishukaEngine:
                 affinity=new_affinity,
                 mood_label=mood_label,
                 facts=facts,
+                is_owner=is_owner,
+                is_group=is_group,
             )
             gemini_reply = self.gemini.generate_reply(system_prompt, history, text)
             if gemini_reply:
@@ -322,6 +328,94 @@ class JishukaEngine:
         self.memory.add_message(user_id, "bot", response_text, chosen_intent)
         return response_text
 
+    def reply_media(
+        self,
+        user_id: int,
+        tg_name: str,
+        media_bytes: bytes,
+        media_mime: str,
+        caption: str = "",
+        is_group: bool = False,
+    ) -> str:
+        """Process an image or voice message via Gemini multimodal and log it to memory."""
+        user = self.memory.get_or_create_user(user_id, tg_name)
+        facts = self.memory.get_facts(user_id)
+        is_owner = user_id in self.owner_ids
+        is_audio = media_mime.startswith("audio/")
+        media_tag = "[Ovozli xabar]" if is_audio else "[Rasm]"
+
+        if caption.strip():
+            extracted = extract_facts(caption)
+            for key, value in extracted.items():
+                self.memory.set_fact(user_id, key, value)
+                facts[key] = value
+                if key == "name":
+                    self.memory.update_user(user_id, custom_name=value)
+                    user["custom_name"] = value
+
+        new_affinity = min(100, int(user.get("affinity", 10)) + 2)
+        new_mood = str(user.get("mood", "playful"))
+        if new_mood == "annoyed":
+            new_mood = "playful"
+
+        if self.gemini is None:
+            fallback = (
+                "Voy, ovozli xabaringni eshitgim kelgandi, lekin hozir Gemini ulanmagan ekan — matn qilib yozib yubor!"
+                if is_audio
+                else "Rasm yuboribsan-a! Lekin hozir rasmlarni ko'radigan ko'zim (Gemini) o'chiq ekan 😅"
+            )
+            self.memory.add_message(user_id, "user", f"{media_tag} {caption}".strip(), "media_fallback")
+            self.memory.add_message(user_id, "bot", fallback, "media_fallback")
+            return fallback
+
+        if caption.strip():
+            prompt_text = (
+                f"Foydalanuvchi senga {'ovozli xabar' if is_audio else 'rasm'} yubordi va izoh qoldirdi: '{caption.strip()}'. "
+                "Shunga Jishuka sifatida tabiiy javob ber."
+            )
+        elif is_audio:
+            prompt_text = "Foydalanuvchi senga ovozli xabar yubordi. Uni tinglab, Jishuka sifatida tabiiy va qisqa javob ber."
+        else:
+            prompt_text = "Foydalanuvchi senga rasm yubordi. Rasmga qarab Jishuka sifatida tabiiy va qisqa izoh ber."
+
+        mood_label = str(MOODS.get(new_mood, MOODS["playful"])["label"])
+        history = self.memory.get_recent_messages(user_id, limit=10)
+        system_prompt = build_system_prompt(
+            user_name=self._display_name(user, facts),
+            rank=get_rank(new_affinity),
+            affinity=new_affinity,
+            mood_label=mood_label,
+            facts=facts,
+            is_owner=is_owner,
+            is_group=is_group,
+        )
+
+        reply = self.gemini.generate_reply(
+            system_prompt,
+            history,
+            prompt_text,
+            media_bytes=media_bytes,
+            media_mime=media_mime,
+        )
+        if not reply:
+            reply = (
+                "Kechirasan, ovozli xabaringni yaxshi eshitolmay qoldim, yana bir yubor yoki yozib qo'y-chi!"
+                if is_audio
+                else "Voy, rasmni ochishda nimadir xato bo'ldi shekilli, yana bir tashlab ko'r-chi!"
+            )
+
+        user_log = f"{media_tag} {caption}".strip()
+        self.memory.update_user(
+            user_id,
+            affinity=new_affinity,
+            mood=new_mood,
+            pending_context=None,
+            message_count=int(user.get("message_count", 0)) + 1,
+        )
+        self.memory.add_message(user_id, "user", user_log, "gemini_media")
+        self.memory.add_message(user_id, "bot", reply, "gemini_media")
+        return reply
+
     def teach(self, pattern: str, response: str, admin_id: int) -> None:
         """Teach Jishuka a new pattern-response pair at runtime."""
         self.memory.add_learned_qa(pattern, response, admin_id)
@@ -344,6 +438,8 @@ class JishukaEngine:
             "message_count": int(user.get("message_count", 0)),
             "facts": facts,
             "ai_mode": f"Gemini ({self.gemini.model})" if self.gemini else "Lokal NLP",
+            "db_backend": self.memory.db_backend,
+            "is_owner": user_id in self.owner_ids,
         }
 
     def set_mood(self, user_id: int, mood: str, tg_name: str = "Foydalanuvchi") -> bool:
@@ -357,6 +453,14 @@ class JishukaEngine:
     def get_recent_unknowns(self, limit: int = 10) -> list[dict[str, Any]]:
         """Return recent unmatched user utterances for /unknowns."""
         return self.memory.get_recent_unknowns(limit=limit)
+
+    def get_stats(self) -> dict[str, Any]:
+        """Return aggregate usage stats for the admin panel."""
+        return self.memory.get_stats()
+
+    def get_all_user_ids(self) -> list[int]:
+        """Return all known user IDs for admin broadcasts."""
+        return self.memory.get_all_user_ids()
 
     def reset(self, user_id: int) -> None:
         """Reset all stored memory and affinity for a user."""

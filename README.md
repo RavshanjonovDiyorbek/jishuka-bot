@@ -5,12 +5,11 @@
 - API kalit bo‘lmasa yoki tarmoq uzilsa, avtomatik ravishda **100% lokal o‘zbekcha NLP dvijogiga** (`ai_engine/nlp.py`) o‘tadi.
 
 ## Imkoniyatlari
-- **Gibrid AI (Gemini + Lokal NLP):** `GEMINI_API_KEY` berilganda Jishuka xarakteri va foydalanuvchi xotirasini promptga qo‘shib Gemini orqali javob beradi; aks holda TF-IDF + fuzzy matching dvijogida ishlaydi.
-- **Uzoq muddatli xotira (`ai_engine/memory.py`):** SQLite bazasida foydalanuvchi ismi, yoshi, yoqtirgan narsalari, suhbat tarixi va munosabat darajasini (0–100) saqlaydi.
-- **Ko‘p qadamli kontekst:** Masalan, Jishuka *"Mashqni hozir boshlaymizmi?"* deb so‘rasa va siz *"ha"* desangiz, davomini tushunib javob beradi.
-- **Kayfiyat va Munosabat tizimi:** Suhbat ohangiga qarab Jishukaning kayfiyati (*Sho‘x, O‘ziga ishongan, Jangovar, Samimiy, Biroz ranjigan*) va unvoningiz (*Yangi tanish → Gildiya yangisi → Ishonchli hamkor → Eng yaqin do‘st*) o‘zgarib boradi.
-- **Takrorlanmas javoblar:** Oxirgi yuborilgan javoblarni eslab qolib, bir xil gapni ketma-ket qaytarmaydi.
-- **Jonli o‘qitish (`/teach`):** Botni o‘chirmasdan Telegram’ning o‘zidan yangi savol-javob o‘rgatish mumkin.
+- **Tabiiy jonli suhbat + Maxsus admin munosabati:** Jishuka Telegramda robotdek emas, tirik suhbatdoshdek gaplashadi; `ADMIN_IDS` da ko‘rsatilgan egasiga esa alohida mehr va muhabbat bilan munosabatda bo‘ladi.
+- **Multimodal (Vision + Voice):** Telegram’da yuborilgan **rasm** va **ovozli xabarlarni** Gemini orqali tushunib javob beradi.
+- **Doimiy PostgreSQL bazasi (Neon / Supabase):** `DATABASE_URL` ulanganda barcha xotira va suhbatlar Render qayta ishga tushganda ham o‘chib ketmaydi (ulangani bo‘lmasa, SQLite ishlatiladi).
+- **Aqlli Guruh rejimi:** Guruhlarda faqat `Jishuka` deb chaqirilganda, `@username` belgilanganda yoki xabariga reply qilinganda javob beradi; yangi a’zolarni kutib oladi.
+- **Admin Panel (`/admin`, `/stats`, `/broadcast`, `/teach`, `/unknowns`):** Statistika, noma’lum xabarlar, o‘qitish va ommaviy xabar yuborish.
 
 ---
 
@@ -59,7 +58,8 @@ python cli_chat.py
    - `BOT_TOKEN` — `@BotFather` tokeni
    - `GEMINI_API_KEY` — Gemini API kaliti
    - `GEMINI_MODEL` — `gemini-3.5-flash-lite`
-   - `ADMIN_IDS` — Telegram ID’ingiz (ixtiyoriy)
+   - `ADMIN_IDS` — Telegram ID’ingiz (masalan, `8822727448`)
+   - `DATABASE_URL` — Bepul **Neon** ([neon.tech](https://neon.tech)) yoki **Supabase** PostgreSQL ulanish manzili (`postgresql://...`). Bu qo‘shilsa, Render’da xotira hech qachon o‘chib ketmaydi!
    *(Render avtomatik beradigan `PORT` o‘zgaruvchisini bot o‘zi ko‘rib, `/` manzilida healthcheck HTTP serverini yoqadi.)*
 
 ---
@@ -69,9 +69,12 @@ python cli_chat.py
 - `/help` — Buyruqlar ro‘yxati
 - `/profile` — Munosabat darajasi, kayfiyat va saqlangan faktlarni ko‘rish
 - `/mood` — Jishuka kayfiyatini tugmalar orqali almashtirish
-- `/teach savol | javob` — Yangi savol-javob o‘rgatish
-- `/unknowns` — Bot tushunmagan oxirgi xabarlarni ko‘rish (admin)
 - `/reset` — Foydalanuvchi xotirasini tozalash
+- `/admin` — Admin boshqaruv paneli (inline tugmalar)
+- `/stats` — Bot statistikasi (admin)
+- `/broadcast matn` — Hamma foydalanuvchilarga e’lon yuborish (admin)
+- `/teach savol | javob` — Yangi savol-javob o‘rgatish (admin)
+- `/unknowns` — Bot tushunmagan oxirgi xabarlarni ko‘rish (admin)
 
 ## Testlarni ishga tushirish
 ```powershell
