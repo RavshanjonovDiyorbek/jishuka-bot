@@ -43,12 +43,12 @@ _UZ_ABBREVIATIONS: dict[str, str] = {
 }
 
 MOOD_VOICE_SETTINGS: dict[str, dict[str, float]] = {
-    "playful": {"stability": 0.35, "similarity_boost": 0.80, "style": 0.55},
-    "warm": {"stability": 0.55, "similarity_boost": 0.82, "style": 0.30},
-    "flirty": {"stability": 0.30, "similarity_boost": 0.84, "style": 0.65},
-    "confident": {"stability": 0.60, "similarity_boost": 0.80, "style": 0.35},
-    "battle": {"stability": 0.45, "similarity_boost": 0.82, "style": 0.60},
-    "annoyed": {"stability": 0.50, "similarity_boost": 0.78, "style": 0.45},
+    "playful": {"stability": 0.52, "similarity_boost": 0.76, "style": 0.10},
+    "warm": {"stability": 0.58, "similarity_boost": 0.78, "style": 0.0},
+    "flirty": {"stability": 0.50, "similarity_boost": 0.78, "style": 0.08},
+    "confident": {"stability": 0.62, "similarity_boost": 0.76, "style": 0.05},
+    "battle": {"stability": 0.56, "similarity_boost": 0.78, "style": 0.12},
+    "annoyed": {"stability": 0.58, "similarity_boost": 0.75, "style": 0.08},
 }
 
 _MODEL_FALLBACK_CHAIN = ("eleven_v4", "eleven_v4_turbo", "eleven_v3", "eleven_multilingual_v2")
@@ -89,12 +89,12 @@ class ElevenLabsTTS:
     def __init__(
         self,
         api_key: str,
-        default_voice_id: str = "FGY2WhTYpPnrIDTdsKH5",
+        default_voice_id: str = "EXAVITQu4vr4xnSDxMaL",
         model_id: str = "eleven_v4",
         timeout: float = 30.0,
     ) -> None:
         self.api_key = api_key.strip()
-        self.default_voice_id = default_voice_id.strip() or "FGY2WhTYpPnrIDTdsKH5"
+        self.default_voice_id = default_voice_id.strip() or "EXAVITQu4vr4xnSDxMaL"
         self.model_id = model_id.strip() or "eleven_v4"
         self.timeout = timeout
 
@@ -106,11 +106,13 @@ class ElevenLabsTTS:
         voice_settings: dict[str, float],
     ) -> tuple[bytes | None, int | None]:
         url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=opus_48000_64"
-        payload = {
+        payload: dict[str, Any] = {
             "text": text,
             "model_id": model_id,
             "voice_settings": voice_settings,
         }
+        if model_id != "eleven_multilingual_v2":
+            payload["language_code"] = "uz"
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
