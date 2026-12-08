@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from ai_engine import JishukaEngine
-from ai_engine.gemini_client import build_system_prompt, parse_mood_tag
+from ai_engine.gemini_client import build_system_prompt, parse_mood_tag, strip_audio_tags
 from ai_engine.nlp import extract_facts
 from ai_engine.tts import _prepare_uzbek_for_tts
 
@@ -229,15 +229,41 @@ class JishukaEngineTests(unittest.TestCase):
             eng.close()
 
     def test_uzbek_tts_preprocessor(self) -> None:
-        raw = "**Slm**, qalesan?! 😉 Nma gap xop~ sallllom https://example.com"
+        raw = "**Slm**, qalesan?! [giggles] 😉 Yo'q, o'zim sho'x g'alati xop~ https://example.com"
         cleaned = _prepare_uzbek_for_tts(raw)
         self.assertNotIn("**", cleaned)
         self.assertNotIn("https://", cleaned)
-        self.assertIn("salom,", cleaned.lower())
-        self.assertIn("qalaysan?!", cleaned.lower())
-        self.assertIn("nima gap", cleaned.lower())
-        self.assertIn("xo'p...", cleaned.lower())
-        self.assertIn("salom", cleaned.lower())
+        self.assertIn("[giggles]", cleaned)
+        self.assertIn("салом,", cleaned.lower())
+        self.assertIn("қалесан?!", cleaned.lower())
+        self.assertIn("йўқ,", cleaned.lower())
+        self.assertIn("ўзим", cleaned.lower())
+        self.assertIn("шўх", cleaned.lower())
+        self.assertIn("ғалати", cleaned.lower())
+        self.assertIn("хўп...", cleaned.lower())
+
+    def test_strip_audio_tags_and_pop_tts_text(self) -> None:
+        self.assertEqual(strip_audio_tags("Voy jonim [giggles] nima gap?"), "Voy jonim nima gap?")
+
+        class TagStubGemini:
+            model = "gemini-3.5-flash-lite"
+
+            def generate_reply(self, system_prompt: str, history: list[dict], user_text: str) -> str:
+                return "[mood:playful] Voy jonim, qattasan-ey? [giggles] Sog'inib ketdim!"
+
+        eng = JishukaEngine(os.path.join(self.tmp_dir, "tts_tags.db"), owner_ids={8822727448})
+        try:
+            eng.gemini = TagStubGemini()  # type: ignore[assignment]
+            visible = eng.reply(8822727448, "Diyorbek", "salom")
+            self.assertEqual(visible, "Voy jonim, qattasan-ey? Sog'inib ketdim!")
+            self.assertNotIn("[giggles]", visible)
+
+            tts_text = eng.pop_tts_text(8822727448, visible)
+            self.assertIn("[giggles]", tts_text)
+            # Subsequent pop falls back to visible
+            self.assertEqual(eng.pop_tts_text(8822727448, visible), visible)
+        finally:
+            eng.close()
 
 
 if __name__ == "__main__":

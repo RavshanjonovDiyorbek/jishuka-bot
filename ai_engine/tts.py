@@ -1,4 +1,4 @@
-"""ElevenLabs Text-to-Speech client (v4, OGG Opus, mood-aware voice settings, Uzbek pre-processor)."""
+"""ElevenLabs Text-to-Speech client (v4, OGG Opus, expressive mood settings, Latin->Cyrillic Uzbek TTS)."""
 
 from __future__ import annotations
 
@@ -12,7 +12,11 @@ from typing import Any
 logger = logging.getLogger("jishuka-tts")
 
 _URL_RE = re.compile(r"https?://\S+")
-_MARKDOWN_RE = re.compile(r"[*_`~#>\[\]]+")
+_AUDIO_TAG_TOKEN_RE = re.compile(
+    r"(\[(?:giggles|laughs|sighs|softly|whispers|excited)\])",
+    flags=re.IGNORECASE,
+)
+_MARKDOWN_RE = re.compile(r"[*_`~#>]+")
 _EMOJI_RE = re.compile(
     "["
     "\U0001F300-\U0001FAFF"
@@ -28,35 +32,106 @@ _SPACE_RE = re.compile(r"\s+")
 
 _UZ_ABBREVIATIONS: dict[str, str] = {
     "slm": "salom",
-    "assalom": "assalomu alaykum",
-    "qalesan": "qalaysan",
-    "qalesiz": "qalaysiz",
-    "qales": "qalaysan",
     "nma": "nima",
-    "nmagap": "nima gap",
     "xop": "xo'p",
-    "xosh": "xo'sh",
-    "rahmattt": "rahmat",
-    "tashakkur": "rahmat",
     "kn": "keyin",
-    "chotki": "zo'r",
 }
 
 MOOD_VOICE_SETTINGS: dict[str, dict[str, float]] = {
-    "playful": {"stability": 0.52, "similarity_boost": 0.76, "style": 0.10},
-    "warm": {"stability": 0.58, "similarity_boost": 0.78, "style": 0.0},
-    "flirty": {"stability": 0.50, "similarity_boost": 0.78, "style": 0.08},
-    "confident": {"stability": 0.62, "similarity_boost": 0.76, "style": 0.05},
-    "battle": {"stability": 0.56, "similarity_boost": 0.78, "style": 0.12},
-    "annoyed": {"stability": 0.58, "similarity_boost": 0.75, "style": 0.08},
+    "playful": {"stability": 0.40, "similarity_boost": 0.78, "style": 0.28},
+    "warm": {"stability": 0.44, "similarity_boost": 0.80, "style": 0.22},
+    "flirty": {"stability": 0.38, "similarity_boost": 0.80, "style": 0.30},
+    "confident": {"stability": 0.46, "similarity_boost": 0.78, "style": 0.24},
+    "battle": {"stability": 0.42, "similarity_boost": 0.80, "style": 0.32},
+    "annoyed": {"stability": 0.45, "similarity_boost": 0.78, "style": 0.25},
 }
 
 _MODEL_FALLBACK_CHAIN = ("eleven_v4", "eleven_v4_turbo", "eleven_v3", "eleven_multilingual_v2")
 
+_MULTI_MAP: list[tuple[str, str]] = [
+    ("Yo'", "Йў"),
+    ("YO'", "ЙЎ"),
+    ("yo'", "йў"),
+    ("O'", "Ў"),
+    ("o'", "ў"),
+    ("G'", "Ғ"),
+    ("g'", "ғ"),
+    ("Sh", "Ш"),
+    ("SH", "Ш"),
+    ("sh", "ш"),
+    ("Ch", "Ч"),
+    ("CH", "Ч"),
+    ("ch", "ч"),
+    ("Ya", "Я"),
+    ("YA", "Я"),
+    ("ya", "я"),
+    ("Yo", "Ё"),
+    ("YO", "Ё"),
+    ("yo", "ё"),
+    ("Yu", "Ю"),
+    ("YU", "Ю"),
+    ("yu", "ю"),
+    ("Ye", "Е"),
+    ("YE", "Е"),
+    ("ye", "е"),
+    ("Ts", "Ц"),
+    ("TS", "Ц"),
+    ("ts", "ц"),
+]
 
-def _prepare_uzbek_for_tts(text: str) -> str:
-    """Normalize Uzbek text and expand chat slang so TTS reads smoothly and naturally."""
-    cleaned = _URL_RE.sub("", text)
+_SINGLE_MAP: dict[str, str] = {
+    "a": "а", "A": "А",
+    "b": "б", "B": "Б",
+    "d": "д", "D": "Д",
+    "e": "е", "E": "Е",
+    "f": "ф", "F": "Ф",
+    "g": "г", "G": "Г",
+    "h": "ҳ", "H": "Ҳ",
+    "i": "и", "I": "И",
+    "j": "ж", "J": "Ж",
+    "k": "к", "K": "К",
+    "l": "л", "L": "Л",
+    "m": "м", "M": "М",
+    "n": "н", "N": "Н",
+    "o": "о", "O": "О",
+    "p": "п", "P": "П",
+    "q": "қ", "Q": "Қ",
+    "r": "р", "R": "Р",
+    "s": "с", "S": "С",
+    "t": "т", "T": "Т",
+    "u": "у", "U": "У",
+    "v": "в", "V": "В",
+    "x": "х", "X": "Х",
+    "y": "й", "Y": "Й",
+    "z": "з", "Z": "З",
+}
+
+
+def _latin_to_cyrillic_uz(text: str) -> str:
+    """Convert Uzbek Latin text to Uzbek Cyrillic for unambiguous TTS pronunciation."""
+    text = _APOSTROPHE_RE.sub("'", text)
+    # Word-initial e/E -> э/Э (mid-word e becomes е)
+    text = re.sub(r"\bE", "Э", text)
+    text = re.sub(r"\be", "э", text)
+
+    for lat, cyr in _MULTI_MAP:
+        text = text.replace(lat, cyr)
+
+    out: list[str] = []
+    n = len(text)
+    for idx, ch in enumerate(text):
+        if ch == "'":
+            prev_is_alpha = idx > 0 and text[idx - 1].isalpha()
+            next_is_alpha = idx + 1 < n and text[idx + 1].isalpha()
+            if prev_is_alpha and next_is_alpha:
+                out.append("ъ")
+            continue
+        out.append(_SINGLE_MAP.get(ch, ch))
+    return "".join(out)
+
+
+def _clean_text_segment(segment: str) -> str:
+    cleaned = _URL_RE.sub("", segment)
     cleaned = cleaned.replace("~", "...")
     cleaned = _MARKDOWN_RE.sub("", cleaned)
     cleaned = _EMOJI_RE.sub(" ", cleaned)
@@ -80,7 +155,24 @@ def _prepare_uzbek_for_tts(text: str) -> str:
         else:
             words.append(token)
 
-    return _SPACE_RE.sub(" ", " ".join(words)).strip()
+    normalized = " ".join(words)
+    return _latin_to_cyrillic_uz(normalized)
+
+
+def _prepare_uzbek_for_tts(text: str) -> str:
+    """Prepare Uzbek text for ElevenLabs v4: preserve audio tags, convert speech to Uzbek Cyrillic."""
+    parts = _AUDIO_TAG_TOKEN_RE.split(text)
+    processed: list[str] = []
+    for part in parts:
+        if not part:
+            continue
+        if _AUDIO_TAG_TOKEN_RE.fullmatch(part):
+            processed.append(part.lower())
+        else:
+            cleaned = _clean_text_segment(part)
+            if cleaned:
+                processed.append(cleaned)
+    return _SPACE_RE.sub(" ", " ".join(processed)).strip()
 
 
 class ElevenLabsTTS:
@@ -159,12 +251,8 @@ class ElevenLabsTTS:
             audio, status = self._call_tts(speech_text, vid, model, voice_settings)
             if audio:
                 return audio
-            # Only continue fallback chain on 4xx model/parameter rejection
             if status is None or not (400 <= status < 500) or status in (401, 403, 429):
-                if idx == 0 and status in (401, 403, 429):
-                    break
-                if status is None:
-                    break
+                break
         return None
 
     def list_voices(self, limit: int = 15) -> list[dict[str, str]]:

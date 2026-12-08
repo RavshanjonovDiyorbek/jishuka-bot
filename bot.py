@@ -173,6 +173,7 @@ async def main() -> None:
     logger.info("Bot authenticated as @%s (id=%s)", bot_username, bot_id)
 
     async def _send_jishuka_reply(message: Message, reply_text: str, is_group: bool) -> None:
+        tts_text = engine.pop_tts_text(message.from_user.id, reply_text) if message.from_user else reply_text
         if _is_voice_enabled(engine, tts) and tts is not None:
             await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.RECORD_VOICE)
             active_voice_id = engine.get_setting("voice_id", "") or cfg.elevenlabs_voice_id
@@ -181,7 +182,7 @@ async def main() -> None:
                 tg_name = message.from_user.first_name or "Do'stim"
                 prof = await asyncio.to_thread(engine.get_profile, message.from_user.id, tg_name)
                 current_mood = str(prof.get("mood", "playful"))
-            audio_bytes = await asyncio.to_thread(tts.synthesize, reply_text, active_voice_id, current_mood)
+            audio_bytes = await asyncio.to_thread(tts.synthesize, tts_text, active_voice_id, current_mood)
             if audio_bytes:
                 voice_file = BufferedInputFile(audio_bytes, filename="jishuka.ogg")
                 caption = reply_text[:1024]

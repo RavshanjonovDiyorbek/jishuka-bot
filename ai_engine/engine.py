@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 from typing import Any
 
-from ai_engine.gemini_client import GeminiClient, build_system_prompt, parse_mood_tag
+from ai_engine.gemini_client import GeminiClient, build_system_prompt, parse_mood_tag, strip_audio_tags
 from ai_engine.knowledge import (
     CONTEXT_HANDLERS,
     FALLBACK_RESPONSES,
@@ -34,6 +34,7 @@ class JishukaEngine:
         self.memory = MemoryStore(db_path, database_url=database_url)
         self.index = TfidfIndex()
         self._learned_map: dict[str, str] = {}
+        self._last_tts_text: dict[int, str] = {}
         self.owner_ids: set[int] = set(owner_ids) if owner_ids else set()
         self.gemini: GeminiClient | None = (
             GeminiClient(gemini_api_key, gemini_model) if gemini_api_key.strip() else None
@@ -43,6 +44,10 @@ class JishukaEngine:
     def close(self) -> None:
         """Close underlying storage connection."""
         self.memory.close()
+
+    def pop_tts_text(self, user_id: int, fallback: str) -> str:
+        """Return and clear the expressive TTS text (with audio tags) for the last reply."""
+        return self._last_tts_text.pop(user_id, fallback)
 
     def rebuild_index(self) -> None:
         """Rebuild the TF-IDF index from static intents and admin-taught Q&A entries."""
@@ -231,8 +236,10 @@ class JishukaEngine:
             )
             gemini_reply = self.gemini.generate_reply(system_prompt, history, text)
             if gemini_reply:
-                ai_mood, clean_reply = parse_mood_tag(gemini_reply)
+                ai_mood, raw_reply = parse_mood_tag(gemini_reply)
                 final_mood = ai_mood if (ai_mood and ai_mood in MOODS) else new_mood
+                self._last_tts_text[user_id] = raw_reply
+                clean_reply = strip_audio_tags(raw_reply) or raw_reply
                 self.memory.update_user(
                     user_id,
                     affinity=new_affinity,
@@ -401,10 +408,11 @@ class JishukaEngine:
         )
         final_mood = new_mood
         if reply:
-            ai_mood, clean_reply = parse_mood_tag(reply)
+            ai_mood, raw_reply = parse_mood_tag(reply)
             if ai_mood and ai_mood in MOODS:
                 final_mood = ai_mood
-            reply = clean_reply
+            self._last_tts_text[user_id] = raw_reply
+            reply = strip_audio_tags(raw_reply) or raw_reply
         else:
             reply = (
                 "Kechirasan, ovozli xabaringni yaxshi eshitolmay qoldim, yana bir yubor yoki yozib qo'y-chi!"
