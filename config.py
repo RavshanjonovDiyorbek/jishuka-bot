@@ -1,0 +1,49 @@
+"""Application configuration loaded from environment variables."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+def _parse_admin_ids(raw: str) -> set[int]:
+    ids: set[int] = set()
+    for part in raw.split(","):
+        cleaned = part.strip()
+        if cleaned.isdigit():
+            ids.add(int(cleaned))
+    return ids
+
+
+def _parse_port(raw: str) -> int | None:
+    cleaned = raw.strip()
+    if cleaned.isdigit():
+        return int(cleaned)
+    return None
+
+
+@dataclass(frozen=True)
+class Config:
+    """Runtime settings for the Jishuka Telegram bot."""
+
+    bot_token: str
+    admin_ids: set[int]
+    db_path: str
+    gemini_api_key: str
+    gemini_model: str
+    port: int | None
+
+
+def load_config() -> Config:
+    """Load configuration from environment variables with safe defaults."""
+    return Config(
+        bot_token=os.getenv("BOT_TOKEN", "").strip(),
+        admin_ids=_parse_admin_ids(os.getenv("ADMIN_IDS", "")),
+        db_path=os.getenv("DB_PATH", "data/jishuka.db").strip() or "data/jishuka.db",
+        gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
+        port=_parse_port(os.getenv("PORT", "")),
+    )
