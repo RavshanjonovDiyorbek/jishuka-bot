@@ -462,6 +462,40 @@ class JishukaEngine:
         """Return all known user IDs for admin broadcasts."""
         return self.memory.get_all_user_ids()
 
+    def is_root_owner(self, user_id: int) -> bool:
+        """Return True if user_id is configured in ADMIN_IDS."""
+        return user_id in self.owner_ids
+
+    def is_admin(self, user_id: int) -> bool:
+        """Return True if user_id is a root owner or dynamically added admin."""
+        if user_id in self.owner_ids:
+            return True
+        return user_id in self.memory.get_db_admins()
+
+    def add_admin(self, user_id: int, added_by: int) -> None:
+        """Add a new admin ID persistently."""
+        self.memory.add_admin(user_id, added_by)
+
+    def remove_admin(self, user_id: int) -> bool:
+        """Remove a dynamically added admin ID; root owners cannot be removed."""
+        if user_id in self.owner_ids:
+            return False
+        return self.memory.remove_admin(user_id)
+
+    def list_admins(self) -> dict[str, list[int]]:
+        """Return sorted lists of root and dynamically added admin IDs."""
+        root = sorted(self.owner_ids)
+        added = sorted(self.memory.get_db_admins() - self.owner_ids)
+        return {"root": root, "added": added}
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        """Fetch a persisted bot setting."""
+        return self.memory.get_setting(key, default)
+
+    def set_setting(self, key: str, value: str) -> None:
+        """Persist a bot setting."""
+        self.memory.set_setting(key, value)
+
     def reset(self, user_id: int) -> None:
         """Reset all stored memory and affinity for a user."""
         self.memory.reset_user(user_id)

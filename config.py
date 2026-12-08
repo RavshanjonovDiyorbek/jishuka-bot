@@ -35,6 +35,9 @@ class Config:
     database_url: str
     gemini_api_key: str
     gemini_model: str
+    elevenlabs_api_key: str
+    elevenlabs_voice_id: str
+    elevenlabs_model: str
     port: int | None
 
 
@@ -47,5 +50,8 @@ def load_config() -> Config:
         database_url=os.getenv("DATABASE_URL", "").strip(),
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
+        elevenlabs_api_key=os.getenv("ELEVENLABS_API_KEY", "").strip(),
+        elevenlabs_voice_id=os.getenv("ELEVENLABS_VOICE_ID", "FGY2WhTYpPnrIDTdsKH5").strip() or "FGY2WhTYpPnrIDTdsKH5",
+        elevenlabs_model=os.getenv("ELEVENLABS_MODEL", "eleven_v3").strip() or "eleven_v3",
         port=_parse_port(os.getenv("PORT", "")),
     )

@@ -175,6 +175,33 @@ class JishukaEngineTests(unittest.TestCase):
         self.assertIn(101, uids)
         self.assertIn(102, uids)
 
+    def test_dynamic_admins_and_settings(self) -> None:
+        eng = JishukaEngine(os.path.join(self.tmp_dir, "admins.db"), owner_ids={8822727448})
+        try:
+            self.assertTrue(eng.is_admin(8822727448))
+            self.assertFalse(eng.is_admin(555555))
+
+            eng.add_admin(555555, 8822727448)
+            self.assertTrue(eng.is_admin(555555))
+            admins = eng.list_admins()
+            self.assertEqual(admins["root"], [8822727448])
+            self.assertEqual(admins["added"], [555555])
+
+            # Root owner cannot be removed
+            self.assertFalse(eng.remove_admin(8822727448))
+            self.assertTrue(eng.is_admin(8822727448))
+
+            # Added admin can be removed
+            self.assertTrue(eng.remove_admin(555555))
+            self.assertFalse(eng.is_admin(555555))
+
+            # Settings persistence
+            self.assertEqual(eng.get_setting("voice_enabled", "on"), "on")
+            eng.set_setting("voice_enabled", "off")
+            self.assertEqual(eng.get_setting("voice_enabled", "on"), "off")
+        finally:
+            eng.close()
+
 
 if __name__ == "__main__":
     unittest.main()

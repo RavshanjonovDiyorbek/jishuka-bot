@@ -188,6 +188,19 @@ class MemoryStore:
                     created_at TEXT NOT NULL
                 )
                 """,
+                """
+                CREATE TABLE IF NOT EXISTS admins (
+                    user_id BIGINT PRIMARY KEY,
+                    added_by BIGINT,
+                    created_at TEXT NOT NULL
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS bot_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """,
             ]
             for stmt in stmts:
                 self._exec(stmt)
@@ -236,6 +249,17 @@ class MemoryStore:
                             user_id INTEGER NOT NULL,
                             text TEXT NOT NULL,
                             created_at TEXT NOT NULL
+                        );
+
+                        CREATE TABLE IF NOT EXISTS admins (
+                            user_id INTEGER PRIMARY KEY,
+                            added_by INTEGER,
+                            created_at TEXT NOT NULL
+                        );
+
+                        CREATE TABLE IF NOT EXISTS bot_settings (
+                            key TEXT PRIMARY KEY,
+                            value TEXT NOT NULL
                         );
                         """
                     )
@@ -364,6 +388,46 @@ class MemoryStore:
         """Return all registered user IDs for admin broadcasts."""
         rows = self._fetchall("SELECT user_id FROM users ORDER BY updated_at DESC")
         return [int(r["user_id"]) for r in rows]
+
+    def add_admin(self, user_id: int, added_by: int) -> None:
+        """Persist a dynamically added admin ID."""
+        self._exec(
+            """
+            INSERT INTO admins (user_id, added_by, created_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT (user_id) DO NOTHING
+            """,
+            (user_id, added_by, _utc_now()),
+        )
+
+    def remove_admin(self, user_id: int) -> bool:
+        """Remove a dynamically added admin ID, returning True if existed."""
+        existing = self._fetchone("SELECT user_id FROM admins WHERE user_id = ?", (user_id,))
+        if existing is None:
+            return False
+        self._exec("DELETE FROM admins WHERE user_id = ?", (user_id,))
+        return True
+
+    def get_db_admins(self) -> set[int]:
+        """Return all dynamically added admin IDs from the database."""
+        rows = self._fetchall("SELECT user_id FROM admins ORDER BY created_at ASC")
+        return {int(r["user_id"]) for r in rows}
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        """Fetch a persisted bot setting value."""
+        row = self._fetchone("SELECT value FROM bot_settings WHERE key = ?", (key,))
+        return str(row["value"]) if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        """Upsert a persisted bot setting value."""
+        self._exec(
+            """
+            INSERT INTO bot_settings (key, value)
+            VALUES (?, ?)
+            ON CONFLICT (key) DO UPDATE SET value = excluded.value
+            """,
+            (key, value),
+        )
 
     def reset_user(self, user_id: int) -> None:
         """Clear a user's facts, message history, and reset profile metrics."""
