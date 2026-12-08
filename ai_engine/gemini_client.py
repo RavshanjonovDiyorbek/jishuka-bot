@@ -5,11 +5,27 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import re
 import urllib.error
 import urllib.request
 from typing import Any
 
 logger = logging.getLogger("jishuka-gemini")
+
+_MOOD_TAG_RE = re.compile(
+    r"^\s*\[mood\s*:\s*(playful|warm|flirty|confident|battle|annoyed)\s*\]\s*",
+    re.IGNORECASE,
+)
+
+
+def parse_mood_tag(raw_text: str) -> tuple[str | None, str]:
+    """Extract and strip a leading [mood:<key>] tag chosen autonomously by Gemini."""
+    m = _MOOD_TAG_RE.match(raw_text)
+    if not m:
+        return None, raw_text.strip()
+    mood_key = m.group(1).lower()
+    cleaned = raw_text[m.end() :].strip()
+    return mood_key, (cleaned or raw_text.strip())
 
 
 def build_system_prompt(
@@ -56,7 +72,10 @@ def build_system_prompt(
         "- HECH QACHON 'Sizga qanday yordam bera olaman?', 'Men sun'iy intellektman', 'Qiziq savol!' kabi robotcha gaplarni ishlatma.\n"
         "- Har bir xabarda suhbatdoshning ismini qaytaraverma — faqat tabiiy paytda ishlat.\n"
         "- Emojini me'yorida qo'y (ko'pi bilan 1-2 ta, har gap oxiriga kamon/yurakcha tiqishtirma).\n"
-        f"- Hozirgi kayfiyating: {mood_label}\n"
+        "- OVOZLI NUTQ USLUBI: gaplaringni telefonda gaplashayotgandek tabiiy pauzalar ('...', '!', '?') bilan yoz; so'zlarni sun'iy cho'zma ('sallllom' emas, 'salom').\n"
+        "- KAYFIYATNI O'ZING TANLA: har bir javobning ENG BOSHIDA suhbat ohangiga qarab o'zing bitta yashirin teg qo'y — faqat shulardan biri: "
+        "[mood:playful], [mood:warm], [mood:flirty], [mood:confident], [mood:battle], [mood:annoyed]. Masalan: '[mood:flirty] Voy, keldingmi...'\n"
+        f"- Avvalgi kayfiyating: {mood_label}\n"
         f"- Xotiradagi faktlar ({user_name} haqida): {facts_text}\n"
         f"{owner_block}{group_block}"
     )

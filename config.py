@@ -52,6 +52,6 @@ def load_config() -> Config:
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
         elevenlabs_api_key=os.getenv("ELEVENLABS_API_KEY", "").strip(),
         elevenlabs_voice_id=os.getenv("ELEVENLABS_VOICE_ID", "FGY2WhTYpPnrIDTdsKH5").strip() or "FGY2WhTYpPnrIDTdsKH5",
-        elevenlabs_model=os.getenv("ELEVENLABS_MODEL", "eleven_v3").strip() or "eleven_v3",
+        elevenlabs_model=os.getenv("ELEVENLABS_MODEL", "eleven_v4").strip() or "eleven_v4",
         port=_parse_port(os.getenv("PORT", "")),
     )

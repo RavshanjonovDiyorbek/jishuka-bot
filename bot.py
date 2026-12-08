@@ -176,9 +176,14 @@ async def main() -> None:
         if _is_voice_enabled(engine, tts) and tts is not None:
             await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.RECORD_VOICE)
             active_voice_id = engine.get_setting("voice_id", "") or cfg.elevenlabs_voice_id
-            audio_bytes = await asyncio.to_thread(tts.synthesize, reply_text, active_voice_id)
+            current_mood = "playful"
+            if message.from_user:
+                tg_name = message.from_user.first_name or "Do'stim"
+                prof = await asyncio.to_thread(engine.get_profile, message.from_user.id, tg_name)
+                current_mood = str(prof.get("mood", "playful"))
+            audio_bytes = await asyncio.to_thread(tts.synthesize, reply_text, active_voice_id, current_mood)
             if audio_bytes:
-                voice_file = BufferedInputFile(audio_bytes, filename="jishuka.mp3")
+                voice_file = BufferedInputFile(audio_bytes, filename="jishuka.ogg")
                 caption = reply_text[:1024]
                 if is_group:
                     await message.reply_voice(voice_file, caption=caption)

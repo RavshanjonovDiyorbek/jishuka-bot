@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 from typing import Any
 
-from ai_engine.gemini_client import GeminiClient, build_system_prompt
+from ai_engine.gemini_client import GeminiClient, build_system_prompt, parse_mood_tag
 from ai_engine.knowledge import (
     CONTEXT_HANDLERS,
     FALLBACK_RESPONSES,
@@ -231,16 +231,18 @@ class JishukaEngine:
             )
             gemini_reply = self.gemini.generate_reply(system_prompt, history, text)
             if gemini_reply:
+                ai_mood, clean_reply = parse_mood_tag(gemini_reply)
+                final_mood = ai_mood if (ai_mood and ai_mood in MOODS) else new_mood
                 self.memory.update_user(
                     user_id,
                     affinity=new_affinity,
-                    mood=new_mood,
+                    mood=final_mood,
                     pending_context=None,
                     message_count=int(user.get("message_count", 0)) + 1,
                 )
                 self.memory.add_message(user_id, "user", text, "gemini")
-                self.memory.add_message(user_id, "bot", gemini_reply, "gemini")
-                return gemini_reply
+                self.memory.add_message(user_id, "bot", clean_reply, "gemini")
+                return clean_reply
 
         # 5. Check pending multi-turn context in local NLP mode
         pending_ctx = user.get("pending_context")
@@ -397,7 +399,13 @@ class JishukaEngine:
             media_bytes=media_bytes,
             media_mime=media_mime,
         )
-        if not reply:
+        final_mood = new_mood
+        if reply:
+            ai_mood, clean_reply = parse_mood_tag(reply)
+            if ai_mood and ai_mood in MOODS:
+                final_mood = ai_mood
+            reply = clean_reply
+        else:
             reply = (
                 "Kechirasan, ovozli xabaringni yaxshi eshitolmay qoldim, yana bir yubor yoki yozib qo'y-chi!"
                 if is_audio
@@ -408,7 +416,7 @@ class JishukaEngine:
         self.memory.update_user(
             user_id,
             affinity=new_affinity,
-            mood=new_mood,
+            mood=final_mood,
             pending_context=None,
             message_count=int(user.get("message_count", 0)) + 1,
         )

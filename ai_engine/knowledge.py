@@ -39,6 +39,14 @@ MOODS: dict[str, dict[str, object]] = {
             "",
         ],
     },
+    "flirty": {
+        "label": "Nozli va mehrli",
+        "openers": [
+            "Hehe~ ❤️",
+            "Ey, jonim~",
+            "",
+        ],
+    },
     "annoyed": {
         "label": "Biрoz ranjigan",
         "openers": [

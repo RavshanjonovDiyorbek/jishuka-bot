@@ -8,8 +8,9 @@ import tempfile
 import unittest
 
 from ai_engine import JishukaEngine
-from ai_engine.gemini_client import build_system_prompt
+from ai_engine.gemini_client import build_system_prompt, parse_mood_tag
 from ai_engine.nlp import extract_facts
+from ai_engine.tts import _prepare_uzbek_for_tts
 
 
 class JishukaEngineTests(unittest.TestCase):
@@ -201,6 +202,42 @@ class JishukaEngineTests(unittest.TestCase):
             self.assertEqual(eng.get_setting("voice_enabled", "on"), "off")
         finally:
             eng.close()
+
+    def test_autonomous_mood_tag_and_persistence(self) -> None:
+        mood, clean = parse_mood_tag("[mood:flirty] Voy, keldingmi... ❤️")
+        self.assertEqual(mood, "flirty")
+        self.assertEqual(clean, "Voy, keldingmi... ❤️")
+
+        mood_none, plain = parse_mood_tag("Oddiy javob")
+        self.assertIsNone(mood_none)
+        self.assertEqual(plain, "Oddiy javob")
+
+        class MoodStubGemini:
+            model = "gemini-3.5-flash-lite"
+
+            def generate_reply(self, system_prompt: str, history: list[dict], user_text: str) -> str:
+                return "[mood:flirty] Voy, seni sog'indim-ku!"
+
+        eng = JishukaEngine(os.path.join(self.tmp_dir, "mood_auto.db"), owner_ids={8822727448})
+        try:
+            eng.gemini = MoodStubGemini()  # type: ignore[assignment]
+            reply = eng.reply(8822727448, "Diyorbek", "salom")
+            self.assertEqual(reply, "Voy, seni sog'indim-ku!")
+            prof = eng.get_profile(8822727448, "Diyorbek")
+            self.assertEqual(prof["mood"], "flirty")
+        finally:
+            eng.close()
+
+    def test_uzbek_tts_preprocessor(self) -> None:
+        raw = "**Slm**, qalesan?! 😉 Nma gap xop~ sallllom https://example.com"
+        cleaned = _prepare_uzbek_for_tts(raw)
+        self.assertNotIn("**", cleaned)
+        self.assertNotIn("https://", cleaned)
+        self.assertIn("salom,", cleaned.lower())
+        self.assertIn("qalaysan?!", cleaned.lower())
+        self.assertIn("nima gap", cleaned.lower())
+        self.assertIn("xo'p...", cleaned.lower())
+        self.assertIn("salom", cleaned.lower())
 
 
 if __name__ == "__main__":
