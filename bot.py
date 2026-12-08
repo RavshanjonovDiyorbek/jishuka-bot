@@ -21,7 +21,7 @@ from aiohttp import web
 
 from ai_engine import JishukaEngine
 from ai_engine.knowledge import MOODS
-from ai_engine.tts import ElevenLabsTTS
+from ai_engine.tts import GEMINI_VOICES, ElevenLabsTTS, GeminiTTS
 from config import load_config
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -88,16 +88,18 @@ async def _check_access(message: Message, engine: JishukaEngine) -> bool:
     return False
 
 
-def _is_voice_enabled(engine: JishukaEngine, tts: ElevenLabsTTS | None) -> bool:
-    if tts is None:
+def _is_voice_enabled(engine: JishukaEngine, has_tts: bool) -> bool:
+    if not has_tts:
         return False
     return engine.get_setting("voice_enabled", "on") == "on"
 
 
-def _format_stats_text(engine: JishukaEngine, tts: ElevenLabsTTS | None) -> str:
+def _format_stats_text(engine: JishukaEngine, has_tts: bool, default_provider: str) -> str:
     stats = engine.get_stats()
     ai_mode = f"Gemini ({engine.gemini.model})" if engine.gemini else "Lokal NLP"
-    voice_state = "Yoqilgan (ElevenLabs)" if _is_voice_enabled(engine, tts) else "O'chirilgan"
+    provider = engine.get_setting("tts_provider", default_provider)
+    provider_label = "Gemini TTS" if provider == "gemini" else "ElevenLabs v4"
+    voice_state = f"Yoqilgan ({provider_label})" if _is_voice_enabled(engine, has_tts) else "O'chirilgan"
     return (
         "📊 **Jishuka Bot Statistikasi:**\n\n"
         f"• Jami foydalanuvchilar: **{stats['total_users']}**\n"
@@ -159,11 +161,15 @@ async def main() -> None:
         database_url=cfg.database_url,
         owner_ids=cfg.admin_ids,
     )
-    tts = (
+    gemini_tts = GeminiTTS(cfg.gemini_api_key, cfg.gemini_tts_voice) if cfg.gemini_api_key else None
+    eleven_tts = (
         ElevenLabsTTS(cfg.elevenlabs_api_key, cfg.elevenlabs_voice_id, cfg.elevenlabs_model)
         if cfg.elevenlabs_api_key
         else None
     )
+    has_tts = (gemini_tts is not None) or (eleven_tts is not None)
+    gemini_voice_names = {name.lower(): name for name, _ in GEMINI_VOICES}
+
     bot = Bot(token=cfg.bot_token)
     dp = Dispatcher()
 
@@ -174,15 +180,32 @@ async def main() -> None:
 
     async def _send_jishuka_reply(message: Message, reply_text: str, is_group: bool) -> None:
         tts_text = engine.pop_tts_text(message.from_user.id, reply_text) if message.from_user else reply_text
-        if _is_voice_enabled(engine, tts) and tts is not None:
+        if _is_voice_enabled(engine, has_tts):
             await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.RECORD_VOICE)
-            active_voice_id = engine.get_setting("voice_id", "") or cfg.elevenlabs_voice_id
             current_mood = "playful"
+            is_owner = False
             if message.from_user:
                 tg_name = message.from_user.first_name or "Do'stim"
                 prof = await asyncio.to_thread(engine.get_profile, message.from_user.id, tg_name)
                 current_mood = str(prof.get("mood", "playful"))
-            audio_bytes = await asyncio.to_thread(tts.synthesize, tts_text, active_voice_id, current_mood)
+                is_owner = bool(prof.get("is_owner", False))
+
+            provider = engine.get_setting("tts_provider", cfg.tts_provider)
+            g_voice = engine.get_setting("gemini_voice", "") or cfg.gemini_tts_voice
+            e_voice = engine.get_setting("voice_id", "") or cfg.elevenlabs_voice_id
+
+            audio_bytes: bytes | None = None
+            if provider == "elevenlabs":
+                if eleven_tts is not None:
+                    audio_bytes = await asyncio.to_thread(eleven_tts.synthesize, tts_text, e_voice, current_mood)
+                if audio_bytes is None and gemini_tts is not None:
+                    audio_bytes = await asyncio.to_thread(gemini_tts.synthesize, tts_text, g_voice, current_mood, is_owner)
+            else:
+                if gemini_tts is not None:
+                    audio_bytes = await asyncio.to_thread(gemini_tts.synthesize, tts_text, g_voice, current_mood, is_owner)
+                if audio_bytes is None and eleven_tts is not None:
+                    audio_bytes = await asyncio.to_thread(eleven_tts.synthesize, tts_text, e_voice, current_mood)
+
             if audio_bytes:
                 voice_file = BufferedInputFile(audio_bytes, filename="jishuka.ogg")
                 caption = reply_text[:1024]
@@ -244,7 +267,7 @@ async def main() -> None:
         facts: dict[str, str] = prof["facts"]
         facts_lines = "\n".join(f"  - {k}: {v}" for k, v in facts.items()) if facts else "  (hali saqlangan fakt yo'q)"
         rank_display = "Sevgilisi & Asosiy Admin ❤️" if prof["is_owner"] else "Admin 🛡"
-        voice_status = "Yoqilgan 🎙️" if _is_voice_enabled(engine, tts) else "O'chirilgan 🔇"
+        voice_status = "Yoqilgan 🎙️" if _is_voice_enabled(engine, has_tts) else "O'chirilgan 🔇"
         await message.answer(
             f"🏹 **Profiling:**\n"
             f"• Ism: {prof['name']}\n"
@@ -285,8 +308,8 @@ async def main() -> None:
     async def cmd_voice(message: Message) -> None:
         if not await _check_access(message, engine):
             return
-        if tts is None:
-            await message.answer("ElevenLabs API kaliti (`ELEVENLABS_API_KEY`) hali sozlanmagan.")
+        if not has_tts:
+            await message.answer("TTS API kaliti (`GEMINI_API_KEY` yoki `ELEVENLABS_API_KEY`) hali sozlanmagan.")
             return
         currently_on = engine.get_setting("voice_enabled", "on") == "on"
         new_state = "off" if currently_on else "on"
@@ -300,21 +323,33 @@ async def main() -> None:
     async def cmd_voices(message: Message) -> None:
         if not await _check_access(message, engine):
             return
-        if tts is None:
-            await message.answer("ElevenLabs API kaliti sozlanmagan.")
+        if not has_tts:
+            await message.answer("TTS API kaliti sozlanmagan.")
             return
-        voices = await asyncio.to_thread(tts.list_voices, 15)
-        if not voices:
-            await message.answer("Ovozlar ro'yxatini olib bo'lmadi.")
-            return
-        active_id = engine.get_setting("voice_id", "") or cfg.elevenlabs_voice_id
-        lines = []
-        for v in voices:
-            mark = "✅ " if v["voice_id"] == active_id else "• "
-            gender = f" ({v['gender']})" if v["gender"] else ""
-            lines.append(f"{mark}**{v['name']}**{gender}\n  `{v['voice_id']}`")
+        provider = engine.get_setting("tts_provider", cfg.tts_provider)
+        active_gemini = engine.get_setting("gemini_voice", "") or cfg.gemini_tts_voice
+        active_eleven = engine.get_setting("voice_id", "") or cfg.elevenlabs_voice_id
+
+        sections: list[str] = []
+        if gemini_tts is not None:
+            g_lines = []
+            for v in gemini_tts.list_voices():
+                mark = "✅ " if provider == "gemini" and v["voice_id"] == active_gemini else "• "
+                g_lines.append(f"{mark}**{v['name']}**\n  `{v['voice_id']}`")
+            sections.append("🎙️ **Gemini TTS ovozlari (tavsiya etilgan, tabiiy hissiyot):**\n" + "\n".join(g_lines))
+
+        if eleven_tts is not None:
+            e_voices = await asyncio.to_thread(eleven_tts.list_voices, 10)
+            if e_voices:
+                e_lines = []
+                for v in e_voices:
+                    mark = "✅ " if provider == "elevenlabs" and v["voice_id"] == active_eleven else "• "
+                    gender = f" ({v['gender']})" if v["gender"] else ""
+                    e_lines.append(f"{mark}**{v['name']}**{gender}\n  `{v['voice_id']}`")
+                sections.append("🎧 **ElevenLabs ovozlari:**\n" + "\n".join(e_lines))
+
         await message.answer(
-            "🎙️ **ElevenLabs ovozlari:**\n\n" + "\n".join(lines) + "\n\nAlmashtirish: `/setvoice VOICE_ID`",
+            "\n\n".join(sections) + "\n\nAlmashtirish: `/setvoice OVOZ_NOMI_YOKI_ID`",
             parse_mode="Markdown",
         )
 
@@ -322,12 +357,19 @@ async def main() -> None:
     async def cmd_setvoice(message: Message) -> None:
         if not await _check_access(message, engine) or not message.text:
             return
-        voice_id = message.text.partition(" ")[2].strip()
-        if not voice_id or " " in voice_id:
-            await message.answer("Format: `/setvoice VOICE_ID`\nAvval `/voices` orqali ID ni ko'ring.", parse_mode="Markdown")
+        voice_arg = message.text.partition(" ")[2].strip()
+        if not voice_arg or " " in voice_arg:
+            await message.answer("Format: `/setvoice OVOZ_NOMI_YOKI_ID`\nAvval `/voices` orqali ko'ring.", parse_mode="Markdown")
             return
-        engine.set_setting("voice_id", voice_id)
-        await message.answer(f"✅ Yangi ovoz saqlandi: `{voice_id}` 🎙️", parse_mode="Markdown")
+        if voice_arg.lower() in gemini_voice_names:
+            canonical = gemini_voice_names[voice_arg.lower()]
+            engine.set_setting("tts_provider", "gemini")
+            engine.set_setting("gemini_voice", canonical)
+            await message.answer(f"✅ Gemini TTS ovozi tanlandi: **{canonical}** 🎙️", parse_mode="Markdown")
+        else:
+            engine.set_setting("tts_provider", "elevenlabs")
+            engine.set_setting("voice_id", voice_arg)
+            await message.answer(f"✅ ElevenLabs ovozi saqlandi: `{voice_arg}` 🎧", parse_mode="Markdown")
 
     @dp.message(Command("addadmin"))
     async def cmd_addadmin(message: Message) -> None:
@@ -369,8 +411,8 @@ async def main() -> None:
         if not await _check_access(message, engine):
             return
         await message.answer(
-            _format_stats_text(engine, tts) + "\n\nKerakli bo'limni tanlang:",
-            reply_markup=_build_admin_keyboard(_is_voice_enabled(engine, tts)),
+            _format_stats_text(engine, has_tts, cfg.tts_provider) + "\n\nKerakli bo'limni tanlang:",
+            reply_markup=_build_admin_keyboard(_is_voice_enabled(engine, has_tts)),
             parse_mode="Markdown",
         )
 
@@ -389,28 +431,28 @@ async def main() -> None:
         if action in {"stats", "refresh"}:
             await callback.answer("Yangilandi!" if action == "refresh" else None)
             await callback.message.edit_text(
-                _format_stats_text(engine, tts) + "\n\nKerakli bo'limni tanlang:",
-                reply_markup=_build_admin_keyboard(_is_voice_enabled(engine, tts)),
+                _format_stats_text(engine, has_tts, cfg.tts_provider) + "\n\nKerakli bo'limni tanlang:",
+                reply_markup=_build_admin_keyboard(_is_voice_enabled(engine, has_tts)),
                 parse_mode="Markdown",
             )
         elif action == "admins":
             await callback.answer()
             await callback.message.edit_text(
                 _format_admins_text(engine),
-                reply_markup=_build_admin_keyboard(_is_voice_enabled(engine, tts)),
+                reply_markup=_build_admin_keyboard(_is_voice_enabled(engine, has_tts)),
                 parse_mode="Markdown",
             )
         elif action == "toggle_voice":
-            if tts is None:
-                await callback.answer("ElevenLabs API kaliti yo'q!", show_alert=True)
+            if not has_tts:
+                await callback.answer("TTS API kaliti yo'q!", show_alert=True)
                 return
             currently_on = engine.get_setting("voice_enabled", "on") == "on"
             new_state = "off" if currently_on else "on"
             engine.set_setting("voice_enabled", new_state)
             await callback.answer("Ovoz yoqildi!" if new_state == "on" else "Ovoz o'chirildi!")
             await callback.message.edit_text(
-                _format_stats_text(engine, tts) + "\n\nKerakli bo'limni tanlang:",
-                reply_markup=_build_admin_keyboard(_is_voice_enabled(engine, tts)),
+                _format_stats_text(engine, has_tts, cfg.tts_provider) + "\n\nKerakli bo'limni tanlang:",
+                reply_markup=_build_admin_keyboard(_is_voice_enabled(engine, has_tts)),
                 parse_mode="Markdown",
             )
         elif action == "unknowns":
@@ -423,7 +465,7 @@ async def main() -> None:
                 txt = "❓ **Oxirgi tushunilmagan xabarlar:**\n\n" + "\n".join(lines)
             await callback.message.edit_text(
                 txt,
-                reply_markup=_build_admin_keyboard(_is_voice_enabled(engine, tts)),
+                reply_markup=_build_admin_keyboard(_is_voice_enabled(engine, has_tts)),
                 parse_mode="Markdown",
             )
         elif action == "broadcast_help":
@@ -432,7 +474,7 @@ async def main() -> None:
                 "📢 **Barcha foydalanuvchilarga xabar yuborish:**\n\n"
                 "Buyruqni quyidagicha yozing:\n"
                 "`/broadcast Hammaga salom! Bugun botimizda yangiliklar bor.`",
-                reply_markup=_build_admin_keyboard(_is_voice_enabled(engine, tts)),
+                reply_markup=_build_admin_keyboard(_is_voice_enabled(engine, has_tts)),
                 parse_mode="Markdown",
             )
         else:
@@ -442,7 +484,7 @@ async def main() -> None:
     async def cmd_stats(message: Message) -> None:
         if not await _check_access(message, engine):
             return
-        await message.answer(_format_stats_text(engine, tts), parse_mode="Markdown")
+        await message.answer(_format_stats_text(engine, has_tts, cfg.tts_provider), parse_mode="Markdown")
 
     @dp.message(Command("broadcast"))
     async def cmd_broadcast(message: Message) -> None:

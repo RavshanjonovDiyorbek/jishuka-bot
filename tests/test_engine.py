@@ -10,7 +10,7 @@ import unittest
 from ai_engine import JishukaEngine
 from ai_engine.gemini_client import build_system_prompt, parse_mood_tag, strip_audio_tags
 from ai_engine.nlp import extract_facts
-from ai_engine.tts import _prepare_uzbek_for_tts
+from ai_engine.tts import _pcm_to_ogg_opus, _prepare_uzbek_for_tts
 
 
 class JishukaEngineTests(unittest.TestCase):
@@ -264,6 +264,13 @@ class JishukaEngineTests(unittest.TestCase):
             self.assertEqual(eng.pop_tts_text(8822727448, visible), visible)
         finally:
             eng.close()
+
+    def test_pcm_to_ogg_opus(self) -> None:
+        # 0.25s of silence at 24kHz mono 16-bit PCM
+        dummy_pcm = b"\x00\x00" * 6000
+        encoded = _pcm_to_ogg_opus(dummy_pcm, sample_rate=24000)
+        self.assertTrue(encoded.startswith(b"OggS") or encoded.startswith(b"RIFF"))
+        self.assertGreater(len(encoded), 100)
 
 
 if __name__ == "__main__":

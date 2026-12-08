@@ -1,12 +1,17 @@
-"""ElevenLabs Text-to-Speech client (v4, OGG Opus, expressive mood settings, Latin->Cyrillic Uzbek TTS)."""
+"""TTS clients: Gemini 2.5 Flash TTS (primary, genuinely expressive) & ElevenLabs v4 (fallback)."""
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import logging
 import re
+import shutil
+import subprocess
 import urllib.error
 import urllib.request
+import wave
 from typing import Any
 
 logger = logging.getLogger("jishuka-tts")
@@ -282,3 +287,198 @@ class ElevenLabsTTS:
                 }
             )
         return result
+
+
+GEMINI_VOICES: list[tuple[str, str]] = [
+    ("Leda", "Mayin, samimiy va jonli qiz"),
+    ("Aoede", "Quvnoq, tiniq va dadil qiz"),
+    ("Kore", "Iliq va ishonchli qiz"),
+    ("Zephyr", "Yengil va sho'x qiz"),
+]
+
+MOOD_VOCAL_DIRECTIONS: dict[str, str] = {
+    "playful": "Playful, bubbly, slightly teasing, light giggling energy with natural pitch rises.",
+    "flirty": "Intimate, warm, softly teasing, affectionate voice dropping softer and closer on tender words.",
+    "warm": "Gentle, caring, reassuring, heartfelt and relaxed conversational warmth.",
+    "confident": "Upbeat, self-assured, expressive and lively.",
+    "battle": "Energetic, bold, determined and spirited.",
+    "annoyed": "Slightly pouting, mock-grumpy yet still fond, with a playful sigh.",
+}
+
+_TAG_ACTING_CUES: dict[str, str] = {
+    "giggles": "Include a brief soft, natural giggle where appropriate.",
+    "laughs": "Include a light, warm laugh where appropriate.",
+    "sighs": "Include a soft, natural sigh.",
+    "softly": "Drop your voice softer and gentler.",
+    "whispers": "Speak parts in a close, intimate whisper.",
+    "excited": "Sound genuinely excited and animated.",
+}
+
+
+def _pcm_to_ogg_opus(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes:
+    """Encode 16-bit mono PCM bytes to Telegram-native OGG Opus via ffmpeg, with WAV fallback."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        try:
+            import imageio_ffmpeg  # type: ignore[import-untyped]
+
+            ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            ffmpeg_bin = None
+
+    if ffmpeg_bin:
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-f",
+                    "s16le",
+                    "-ar",
+                    str(sample_rate),
+                    "-ac",
+                    "1",
+                    "-i",
+                    "pipe:0",
+                    "-c:a",
+                    "libopus",
+                    "-b:a",
+                    "48k",
+                    "-f",
+                    "ogg",
+                    "pipe:1",
+                ],
+                input=pcm_bytes,
+                capture_output=True,
+                timeout=20,
+            )
+            if proc.returncode == 0 and proc.stdout.startswith(b"OggS"):
+                return proc.stdout
+            logger.warning("ffmpeg OGG Opus encoding failed (rc=%s), falling back to WAV", proc.returncode)
+        except Exception as err:
+            logger.warning("ffmpeg invocation failed (%s), falling back to WAV", err)
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+class GeminiTTS:
+    """Google Gemini 2.5 Flash TTS client producing expressive, human-like Uzbek voice notes."""
+
+    def __init__(
+        self,
+        api_key: str,
+        default_voice: str = "Leda",
+        timeout: float = 35.0,
+    ) -> None:
+        self.api_key = api_key.strip()
+        self.default_voice = default_voice.strip() or "Leda"
+        self.timeout = timeout
+
+    def _prepare_prompt(self, text: str, mood: str, is_owner: bool) -> str:
+        cues: list[str] = []
+        for match in _AUDIO_TAG_TOKEN_RE.finditer(text):
+            key = match.group(1).strip("[]").lower()
+            if key in _TAG_ACTING_CUES and _TAG_ACTING_CUES[key] not in cues:
+                cues.append(_TAG_ACTING_CUES[key])
+
+        cleaned = _AUDIO_TAG_TOKEN_RE.sub(" ", text)
+        cleaned = _URL_RE.sub("", cleaned)
+        cleaned = cleaned.replace("~", "...")
+        cleaned = _MARKDOWN_RE.sub("", cleaned)
+        cleaned = _EMOJI_RE.sub(" ", cleaned)
+        cleaned = _APOSTROPHE_RE.sub("'", cleaned)
+        cleaned = _SPACE_RE.sub(" ", cleaned).strip()
+
+        mood_dir = MOOD_VOCAL_DIRECTIONS.get(mood, MOOD_VOCAL_DIRECTIONS["playful"])
+        rel_dir = (
+            "You are sending a personal voice note to your beloved boyfriend on Telegram."
+            if is_owner
+            else "You are sending a casual voice note to a friend on Telegram."
+        )
+        extra_cue = (" " + " ".join(cues)) if cues else ""
+        return (
+            f"Act as a real young Uzbek woman speaking naturally in colloquial Tashkent Uzbek — NOT reading like a robot or announcer. "
+            f"{rel_dir} Mood: {mood_dir}{extra_cue} "
+            f"Vary your pitch, volume (soft/intimate on quiet words, lively on questions/exclamations), breath, and natural pauses:\n\n"
+            f"{cleaned}"
+        )
+
+    def synthesize(
+        self,
+        text: str,
+        voice_name: str | None = None,
+        mood: str = "playful",
+        is_owner: bool = False,
+    ) -> bytes | None:
+        """Synthesize expressive Uzbek speech via Gemini 2.5 Flash TTS as OGG Opus bytes."""
+        if not self.api_key:
+            return None
+        stripped = _AUDIO_TAG_TOKEN_RE.sub("", text)
+        stripped = _EMOJI_RE.sub("", stripped)
+        stripped = _MARKDOWN_RE.sub("", stripped).strip()
+        if not stripped:
+            return None
+
+        vname = (voice_name or self.default_voice).strip() or self.default_voice
+        prompt = self._prepare_prompt(text, mood, is_owner)
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"gemini-2.5-flash-preview-tts:generateContent?key={self.api_key}"
+        )
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {
+                        "prebuiltVoiceConfig": {"voiceName": vname},
+                    }
+                },
+            },
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            body = ""
+            try:
+                body = err.read().decode("utf-8", errors="ignore")[:250]
+            except Exception:
+                pass
+            logger.warning("GeminiTTS HTTPError %s: %s", err.code, body)
+            return None
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as err:
+            logger.warning("GeminiTTS failed: %s", err)
+            return None
+
+        try:
+            parts = data["candidates"][0]["content"]["parts"]
+            for part in parts:
+                inline = part.get("inlineData") or part.get("inline_data")
+                if inline and inline.get("data"):
+                    pcm = base64.b64decode(inline["data"])
+                    if pcm:
+                        return _pcm_to_ogg_opus(pcm, sample_rate=24000)
+            return None
+        except (KeyError, IndexError, TypeError, ValueError) as err:
+            logger.warning("Unexpected GeminiTTS payload: %s", err)
+            return None
+
+    def list_voices(self) -> list[dict[str, str]]:
+        """Return curated Gemini female voices."""
+        return [
+            {"voice_id": name, "name": f"{name} — {desc}", "gender": "female"}
+            for name, desc in GEMINI_VOICES
+        ]
