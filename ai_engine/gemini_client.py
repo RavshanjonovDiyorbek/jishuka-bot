@@ -12,6 +12,12 @@ from typing import Any
 
 logger = logging.getLogger("jishuka-gemini")
 
+_GEMINI_FALLBACK_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-2.5-flash-lite",
+)
+
 _MOOD_TAG_RE = re.compile(
     r"^\s*\[mood\s*:\s*(playful|warm|flirty|confident|battle|annoyed)\s*\]\s*",
     re.IGNORECASE,
@@ -153,30 +159,40 @@ class GeminiClient:
             },
         }
 
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent?key={self.api_key}"
-        )
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
+        encoded_payload = json.dumps(payload).encode("utf-8")
+        models_to_try = [self.model] + [m for m in _GEMINI_FALLBACK_MODELS if m != self.model]
+        data: dict[str, Any] | None = None
 
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as err:
-            body = ""
+        for model_name in models_to_try:
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model_name}:generateContent?key={self.api_key}"
+            )
+            req = urllib.request.Request(
+                url,
+                data=encoded_payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
             try:
-                body = err.read().decode("utf-8", errors="ignore")[:300]
-            except Exception:
-                pass
-            logger.warning("Gemini HTTPError %s: %s", err.code, body)
-            return None
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as err:
-            logger.warning("Gemini request failed: %s", err)
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    break
+            except urllib.error.HTTPError as err:
+                body = ""
+                try:
+                    body = err.read().decode("utf-8", errors="ignore")[:300]
+                except Exception:
+                    pass
+                logger.warning("Gemini HTTPError %s (%s): %s", err.code, model_name, body)
+                if err.code in (404, 429, 503, 500, 502, 504):
+                    continue
+                return None
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as err:
+                logger.warning("Gemini request failed (%s): %s", model_name, err)
+                continue
+
+        if data is None:
             return None
 
         try:
