@@ -39,6 +39,12 @@ _AUDIO_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 
+_ALLOWED_REACTIONS: set[str] = {
+    "❤️", "🔥", "🥰", "😂", "🤣", "😍", "😘", "😁", "😱", "🤯",
+    "😭", "😢", "🤔", "👀", "👏", "👍", "👎", "🙏", "🎉", "🤩",
+    "😡", "🤬", "🤨", "😴", "😈", "💔", "💯", "🤗", "🫡", "🙈",
+}
+
 
 def parse_mood_tag(raw_text: str) -> tuple[str | None, str]:
     """Extract and strip a leading [mood:<key>] tag chosen autonomously by Gemini."""
@@ -64,7 +70,7 @@ def parse_dual_reply(raw_text: str) -> dict[str, Any]:
     m_react = _REACT_TAG_RE.search(rest)
     if m_react:
         candidate = m_react.group(1).strip()
-        if candidate in {"❤️", "🔥", "😂", "👀", "🥰", "👍", "😭", "😮"}:
+        if candidate in _ALLOWED_REACTIONS:
             reaction = candidate
         rest = _REACT_TAG_RE.sub(" ", rest, count=1).strip()
 
@@ -154,7 +160,8 @@ def build_system_prompt(
     )
 
     sticker_hint = (
-        f"• Xohlasang mos paytda bitta stiker tegini qo'shishing mumkin (faqat shulardan biri): {', '.join(f'[sticker:{t}]' for t in sticker_tags)}.\n"
+        "• Stiker/GIF qoidasi: Xaraktering va kayfiyatingga mos kelsa, har 3-5 xabarda bir marta (HAR XABARDA EMAS, tirik insondek tabiiy!) "
+        f"faqat shulardan bitta teg qo'shishing mumkin: {', '.join(f'[sticker:{t}]' for t in sticker_tags)}.\n"
         if sticker_tags
         else ""
     )
@@ -172,6 +179,12 @@ def build_system_prompt(
         "JONLI XARAKTER VA HISSIYOT QOIDALARI (MONOTON BO'LMA!):\n"
         "- HAR SAFAR \"Haaa...\" yoki \"Eee...\" deb xo'rsinib boshlash, \"Oho!\" yoki \"...dermish\" iborasi bilan boshlash va har gapga \"asalim / jonim / shirin\" qo'shish TAQIQLANGAN! Erkalash so'zini faqat juda o'rni kelganda (3-4 xabarda 1 marta) ishlat va \"asalim\" so'zini gapning eng boshiga yakka qo'yma.\n"
         "- Doim 'sen' deb gapir ('Boring' emas 'Bor' deb senla!), 'Sizga qanday yordam bera olaman?' yoki 'Men sun'iy intellektman' dema.\n"
+        "- ANIQLIK VA HALOLLIK: Rasm, video yoki GIF ichida yo'q narsani ('kompas ko'rsatyapsan' kabi) hech qachon o'ylab topma! "
+        "Agar foydalanuvchi oldingi video/rasmdagi yozuvni o'qib berishni yoki to'liq aytishni so'rasa, tarixdagi aniq matnni SHU JAVOBNING O'ZIDA to'liq o'qib/tarjima qilib ber "
+        "(yoki aniq eslolmasang halol qilib 'yaxshi ko'rinmapti, yana tashlab yuborchi' de) — 'hozir o'qib beraman' deb o'qimasdan to'xtab qolma!\n"
+        "- REAKSIYA QOIDASI: Xabarlarga faqat ~35-45% holatda (hammasiga emas!), kayfiyatga mos reaksiya bos: "
+        "❤️, 🔥, 🥰, 😂, 🤣, 😍, 😘, 😁, 😱, 🤯, 😭, 😢, 🤔, 👀, 👏, 👍, 🎉, 🤩, 🤨, 😴, 😈, 💔, 💯, 🤗, 🙈. "
+        "Ketma-ket bir xil reaksiyani (ayniqsa 👀 ni) takrorlayverma!\n"
         "- Har bir xabarda ismini qaytaraverma — faqat tabiiy paytda ishlat.\n"
         "- Suhbatdoshning gapiga qarab XARAKTER ko'rsat:\n"
         "  * Hazil yoki maqtov bo'lsa -> [mood:playful] chaqqon, ayyorona kulimsirab, sho'x javob qaytar (\"Qo'ysang-chi, aldama!\", \"Rostanmi, bugun boshqachasan-u!\").\n"
@@ -193,7 +206,8 @@ def build_system_prompt(
         f"- Kayfiyat: {mood_label} | Ichki holat: {emotion_note or 'tabiiy'} | Vaqt energiyasi: {energy_note or 'kunduzgi'}\n"
         f"{recall_block}{web_block}\n"
         "FORMAT:\n"
-        "[mood:playful|warm|flirty|confident|battle|annoyed] [react:❤️|🔥|😂|👀|🥰 (ixtiyoriy)] "
+        "[mood:playful|warm|flirty|confident|battle|annoyed] "
+        "[react:❤️|🔥|🥰|😂|🤣|😍|😘|😁|😱|🤯|😭|😢|🤔|👀|👏|👍|🎉|🤩|🤨|😴|😈|💔|💯|🤗|🙈 (ixtiyoriy, har doim emas)] "
         f"{sticker_hint}"
         "Oddiy yozma Telegram matn (2 ta pufakchaga bo'lish uchun ' || ' qo'y)\n"
         "<voice>Toza Toshkentcha ovoz ssenariysi</voice>\n"
@@ -475,7 +489,7 @@ class GeminiClient:
                 "generationConfig": {
                     "temperature": 0.9,
                     "topP": 0.95,
-                    "maxOutputTokens": 450,
+                    "maxOutputTokens": 650,
                 },
             }
 

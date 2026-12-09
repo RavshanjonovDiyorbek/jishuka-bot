@@ -614,27 +614,28 @@ class JishukaEngine:
         if caption.strip():
             prompt_text = (
                 f"Foydalanuvchi senga {media_noun} yubordi va izoh qoldirdi: '{caption.strip()}'. "
-                "Shunga Jishuka sifatida tabiiy javob ber va <media_note>...</media_note> qo'sh."
+                "Shunga Jishuka sifatida aniq va tabiiy javob ber (yo'q narsani to'qib chiqarma!). "
+                "<media_note> ichiga esa ham ko'rgan/eshitgan narsangni, ham ekrandagi yozuvlar, subtitrlar yoki aytilgan aniq iqtiboslarni SO'ZMA-SO'Z (300 belgigacha) yozib qo'y."
             )
         elif is_audio:
             prompt_text = (
-                "Foydalanuvchi senga ovozli xabar yubordi. Uni tinglab Jishuka sifatida tabiiy javob ber "
-                "va ovozda nima deyilganini 1 gapda <media_note>...</media_note> ichiga yoz."
+                "Foydalanuvchi senga ovozli xabar yubordi. Uni diqqat bilan tinglab Jishuka sifatida tabiiy javob ber "
+                "va ovozda aytilgan aniq gap/iqtibosni SO'ZMA-SO'Z (300 belgigacha) <media_note>...</media_note> ichiga yoz."
             )
         elif is_video:
             prompt_text = (
-                "Foydalanuvchi senga video yubordi. Videoni ko'rib Jishuka sifatida tabiiy izoh ber "
-                "va videoda nima bo'layotganini 1 gapda <media_note>...</media_note> ichiga yoz."
+                "Foydalanuvchi senga video yubordi. Videoni sinchiklab ko'rib Jishuka sifatida aniq va tabiiy izoh ber (yo'q narsani to'qima!). "
+                "<media_note> ichiga ham videoda nima bo'layotganini, ham kadrdagi har qanday matn, subtitr yoki gaplarni SO'ZMA-SO'Z (300 belgigacha) yozib qo'y."
             )
         elif is_pdf:
             prompt_text = (
                 "Foydalanuvchi senga PDF hujjat yubordi. Hujjatni o'qib Jishuka sifatida foydali va jonli javob ber "
-                "va hujjat mazmunini 1 gapda <media_note>...</media_note> ichiga yoz."
+                "va hujjat mazmuni hamda asosiy matnini (300 belgigacha) <media_note>...</media_note> ichiga yoz."
             )
         else:
             prompt_text = (
-                "Foydalanuvchi senga rasm yubordi. Rasmga qarab Jishuka sifatida tabiiy izoh ber "
-                "va rasmda nima borligini 1 gapda <media_note>...</media_note> ichiga yoz."
+                "Foydalanuvchi senga rasm yubordi. Rasmga diqqat bilan qarab Jishuka sifatida aniq va tabiiy izoh ber (yo'q narsani o'ylab topma!). "
+                "<media_note> ichiga rasmda nima borligini va agar yozuv/matn bo'lsa uni SO'ZMA-SO'Z (300 belgigacha) yozib qo'y."
             )
 
         mood_label = str(MOODS.get(new_mood, MOODS["playful"])["label"])
@@ -961,13 +962,27 @@ class JishukaEngine:
         """Store Telegram voice.file_id for instant reuse."""
         self.memory.set_cached_voice(voice_hash, file_id)
 
-    def add_sticker(self, tag: str, file_id: str, added_by: int) -> None:
-        """Save a Telegram sticker under a tag."""
-        self.memory.add_sticker(tag, file_id, added_by)
+    def add_sticker(
+        self,
+        tag: str,
+        file_id: str,
+        added_by: int,
+        media_type: str = "sticker",
+    ) -> None:
+        """Save a Telegram sticker or GIF animation under a tag."""
+        self.memory.add_sticker(tag, file_id, added_by, media_type=media_type)
+
+    def get_random_sticker_item(self, tag: str) -> dict[str, str] | None:
+        """Pick a saved sticker/GIF item ({file_id, media_type}) by tag."""
+        return self.memory.get_random_sticker_item(tag)
 
     def get_random_sticker(self, tag: str) -> str | None:
         """Pick a saved sticker file_id by tag."""
         return self.memory.get_random_sticker(tag)
+
+    def delete_stickers_by_tag(self, tag: str) -> int:
+        """Delete all saved stickers/GIFs for a tag and return count deleted."""
+        return self.memory.delete_stickers_by_tag(tag)
 
     def list_sticker_tags(self) -> dict[str, int]:
         """Return sticker counts per tag."""

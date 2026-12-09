@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 import httpx
 
 from ai_engine import JishukaEngine
-from ai_engine.gemini_client import GeminiClient
+from ai_engine.gemini_client import GeminiClient, build_system_prompt, parse_dual_reply
 
 
 def _mock_response(status_code: int, json_data: dict | None = None, headers: dict | None = None) -> MagicMock:
@@ -145,6 +145,51 @@ class VideoSupportTests(unittest.TestCase):
             self.assertNotIn("rasm", res_failed.text.lower())
         finally:
             engine.close()
+
+    def test_expanded_reactions_parse_and_reject_unknown(self) -> None:
+        for emoji in ("🤣", "😢", "😈", "🙈", "💔", "🤗", "🤨", "💯", "🤬"):
+            parsed = parse_dual_reply(f"[mood:playful] [react:{emoji}] Salom!\n<voice>Salom!</voice>")
+            self.assertEqual(parsed["reaction"], emoji)
+
+        bad = parse_dual_reply("[mood:playful] [react:invalid_emoji] Salom!\n<voice>Salom!</voice>")
+        self.assertIsNone(bad["reaction"])
+
+    def test_sticker_and_gif_storage_retrieval_and_delete(self) -> None:
+        engine = JishukaEngine(self.db_path)
+        try:
+            engine.add_sticker("love", "fid_sticker_1", 1001, media_type="sticker")
+            engine.add_sticker("tease", "fid_gif_1", 1001, media_type="animation")
+
+            s_item = engine.get_random_sticker_item("love")
+            self.assertEqual(s_item, {"file_id": "fid_sticker_1", "media_type": "sticker"})
+            self.assertEqual(engine.get_random_sticker("love"), "fid_sticker_1")
+
+            g_item = engine.get_random_sticker_item("tease")
+            self.assertEqual(g_item, {"file_id": "fid_gif_1", "media_type": "animation"})
+            self.assertEqual(engine.get_random_sticker("tease"), "fid_gif_1")
+
+            deleted = engine.delete_stickers_by_tag("tease")
+            self.assertEqual(deleted, 1)
+            self.assertIsNone(engine.get_random_sticker_item("tease"))
+            self.assertEqual(engine.list_sticker_tags(), {"love": 1})
+        finally:
+            engine.close()
+
+    def test_system_prompt_has_anti_hallucination_reactions_and_sticker_rules(self) -> None:
+        prompt = build_system_prompt(
+            user_name="Zeno",
+            rank="Sword Duke",
+            affinity=90,
+            mood_label="Sho'x",
+            facts={},
+            is_owner=True,
+            sticker_tags=["love", "laugh"],
+        )
+        self.assertIn("ANIQLIK VA HALOLLIK", prompt)
+        self.assertIn("🤣", prompt)
+        self.assertIn("💔", prompt)
+        self.assertIn("[sticker:love]", prompt)
+        self.assertIn("3-5 xabarda bir marta", prompt)
 
 
 if __name__ == "__main__":

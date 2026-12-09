@@ -51,6 +51,20 @@ def _build_mood_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
+STICKER_PRESET_TAGS: list[tuple[str, str]] = [
+    ("love", "❤️ Mehr/Sevgi"),
+    ("laugh", "😂 Kulgi/Hazil"),
+    ("tease", "😏 Sho'x/Ayyor"),
+    ("pout", "🥺 Araz/Erka"),
+    ("blush", "😊 Uyalish"),
+    ("angry", "😡 Jahl"),
+    ("sad", "😢 Xafa/Hamdard"),
+    ("shock", "😮 Hayron"),
+    ("hi", "👋 Salom/Xayr"),
+    ("cool", "🔥 Zo'r/Maqtov"),
+]
+
+
 def _build_admin_keyboard(voice_on: bool) -> InlineKeyboardMarkup:
     voice_label = "🎙️ Ovoz: ON" if voice_on else "🔇 Ovoz: OFF"
     return InlineKeyboardMarkup(
@@ -64,11 +78,46 @@ def _build_admin_keyboard(voice_on: bool) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text=voice_label, callback_data="admin:toggle_voice"),
             ],
             [
+                InlineKeyboardButton(text="🎭 Stikerlar", callback_data="admin:stickers"),
                 InlineKeyboardButton(text="📢 E'lon yuborish", callback_data="admin:broadcast_help"),
+            ],
+            [
                 InlineKeyboardButton(text="🔄 Yangilash", callback_data="admin:refresh"),
             ],
         ]
     )
+
+
+def _build_stickers_menu(engine: JishukaEngine) -> tuple[str, InlineKeyboardMarkup]:
+    tags_map = engine.list_sticker_tags()
+    if tags_map:
+        saved_lines = ", ".join(f"`{t}` ({c})" for t, c in tags_map.items())
+    else:
+        saved_lines = "_Hozircha saqlangan stiker yo'q_"
+    text = (
+        "🎭 **Jishuka Stiker va GIF Boshqaruvi**\n\n"
+        f"• Saqlangan teglar: {saved_lines}\n\n"
+        "Jishuka xarakteriga mos paytda siz yuklagan stiker (oddiy, animatsiyali) yoki GIF’larni o‘zi tanlab yuboradi.\n"
+        "Qo‘shish uchun tegni tanlang:"
+    )
+    rows: list[list[InlineKeyboardButton]] = []
+    current_row: list[InlineKeyboardButton] = []
+    for tag, label in STICKER_PRESET_TAGS:
+        cnt = tags_map.get(tag, 0)
+        btn_text = f"{label} ({cnt})" if cnt else label
+        current_row.append(InlineKeyboardButton(text=btn_text, callback_data=f"admin:st_add:{tag}"))
+        if len(current_row) == 2:
+            rows.append(current_row)
+            current_row = []
+    if current_row:
+        rows.append(current_row)
+    rows.append(
+        [
+            InlineKeyboardButton(text="🗑 Tegni tozalash", callback_data="admin:st_clear_menu"),
+            InlineKeyboardButton(text="◀️ Orqaga", callback_data="admin:stats"),
+        ]
+    )
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _is_group_chat(message: Message) -> bool:
@@ -207,6 +256,9 @@ async def main() -> None:
     # Per-(chat_id, user_id) 2.0s debounce state for rapid multi-line text messages
     debounce_buffers: dict[tuple[int, int], list[Message]] = {}
     debounce_tasks: dict[tuple[int, int], asyncio.Task[Any]] = {}
+    pending_sticker_tag: dict[int, str] = {}
+    last_reaction_by_chat: dict[int, str] = {}
+    last_sticker_sent_by_chat: dict[int, bool] = {}
 
     async def _send_text_bubbles(message: Message, result: ReplyResult, is_group: bool) -> None:
         bubbles = result.bubbles or [result.text]
@@ -255,13 +307,20 @@ async def main() -> None:
         return None
 
     async def _send_jishuka_reply(message: Message, result: ReplyResult, is_group: bool) -> None:
+        chat_id = message.chat.id
         if result.reaction:
-            with suppress(Exception):
-                await bot.set_message_reaction(
-                    chat_id=message.chat.id,
-                    message_id=message.message_id,
-                    reaction=[ReactionTypeEmoji(emoji=result.reaction)],
-                )
+            if result.reaction == last_reaction_by_chat.get(chat_id):
+                last_reaction_by_chat.pop(chat_id, None)
+            else:
+                with suppress(Exception):
+                    await bot.set_message_reaction(
+                        chat_id=chat_id,
+                        message_id=message.message_id,
+                        reaction=[ReactionTypeEmoji(emoji=result.reaction)],
+                    )
+                last_reaction_by_chat[chat_id] = result.reaction
+        else:
+            last_reaction_by_chat.pop(chat_id, None)
 
         sent_voice_ok = False
         voice_on = _is_voice_enabled(engine, has_tts)
@@ -323,11 +382,17 @@ async def main() -> None:
         if not sent_voice_ok:
             await _send_text_bubbles(message, result, is_group)
 
-        if result.sticker_tag:
-            sticker_fid = await asyncio.to_thread(engine.get_random_sticker, result.sticker_tag)
-            if sticker_fid:
+        sent_sticker_now = False
+        if result.sticker_tag and not last_sticker_sent_by_chat.get(chat_id, False):
+            sticker_item = await asyncio.to_thread(engine.get_random_sticker_item, result.sticker_tag)
+            if sticker_item:
                 with suppress(Exception):
-                    await message.answer_sticker(sticker_fid)
+                    if sticker_item.get("media_type") == "animation":
+                        await message.answer_animation(sticker_item["file_id"])
+                    else:
+                        await message.answer_sticker(sticker_item["file_id"])
+                    sent_sticker_now = True
+        last_sticker_sent_by_chat[chat_id] = sent_sticker_now
 
         # Run deep memory extraction strictly AFTER reply delivery so TTS never competes for CPU/API
         if result.message_count > 0 and result.message_count % 6 == 0 and message.from_user:
@@ -719,6 +784,55 @@ async def main() -> None:
                 reply_markup=_build_admin_keyboard(_is_voice_enabled(engine, has_tts)),
                 parse_mode="Markdown",
             )
+        elif action == "stickers":
+            await callback.answer()
+            pending_sticker_tag.pop(callback.from_user.id, None)
+            st_text, st_markup = await asyncio.to_thread(_build_stickers_menu, engine)
+            await callback.message.edit_text(st_text, reply_markup=st_markup, parse_mode="Markdown")
+        elif action.startswith("st_add:"):
+            tag = action.split(":", 1)[1].strip().lower()
+            pending_sticker_tag[callback.from_user.id] = tag
+            await callback.answer(f"'{tag}' uchun stiker/GIF kutyapman")
+            done_markup = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="✅ Tugatish", callback_data="admin:st_done")]]
+            )
+            await callback.message.edit_text(
+                f"📥 Endi menga `{tag}` kayfiyati uchun **stiker** (oddiy/animatsiyali) yoki **GIF** yuboring!\n"
+                "Bir nechta ketma-ket tashlashingiz mumkin. Tugatgach pastdagi tugmani bosing 👇",
+                reply_markup=done_markup,
+                parse_mode="Markdown",
+            )
+        elif action == "st_done":
+            pending_sticker_tag.pop(callback.from_user.id, None)
+            await callback.answer("Saqlandi!")
+            st_text, st_markup = await asyncio.to_thread(_build_stickers_menu, engine)
+            await callback.message.edit_text(st_text, reply_markup=st_markup, parse_mode="Markdown")
+        elif action == "st_clear_menu":
+            tags_map = await asyncio.to_thread(engine.list_sticker_tags)
+            if not tags_map:
+                await callback.answer("O'chirish uchun saqlangan stiker yo'q!", show_alert=True)
+                return
+            await callback.answer()
+            del_rows: list[list[InlineKeyboardButton]] = []
+            curr: list[InlineKeyboardButton] = []
+            for t, cnt in tags_map.items():
+                curr.append(InlineKeyboardButton(text=f"🗑 {t} ({cnt})", callback_data=f"admin:st_del:{t}"))
+                if len(curr) == 2:
+                    del_rows.append(curr)
+                    curr = []
+            if curr:
+                del_rows.append(curr)
+            del_rows.append([InlineKeyboardButton(text="◀️ Orqaga", callback_data="admin:stickers")])
+            await callback.message.edit_text(
+                "🗑 Qaysi tegdagi stiker/GIF’larni tozalamoqchisiz?",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=del_rows),
+            )
+        elif action.startswith("st_del:"):
+            tag = action.split(":", 1)[1].strip().lower()
+            deleted = await asyncio.to_thread(engine.delete_stickers_by_tag, tag)
+            await callback.answer(f"🗑 '{tag}' dan {deleted} ta o'chirildi!")
+            st_text, st_markup = await asyncio.to_thread(_build_stickers_menu, engine)
+            await callback.message.edit_text(st_text, reply_markup=st_markup, parse_mode="Markdown")
         elif action == "broadcast_help":
             await callback.answer()
             await callback.message.edit_text(
@@ -803,18 +917,30 @@ async def main() -> None:
             return
         tag = message.text.partition(" ")[2].strip().lower()
         replied = message.reply_to_message
-        if not tag or not replied or not replied.sticker:
+        replied_fid = ""
+        replied_type = "sticker"
+        if replied and replied.sticker:
+            replied_fid = replied.sticker.file_id
+            replied_type = "sticker"
+        elif replied and replied.animation:
+            replied_fid = replied.animation.file_id
+            replied_type = "animation"
+        if not tag or not replied_fid:
             tags_map = await asyncio.to_thread(engine.list_sticker_tags)
             existing = ", ".join(f"`{t}` ({c})" for t, c in tags_map.items()) or "hali yo'q"
             await message.answer(
-                "Stikerga **reply** qilib `/addsticker teg` deb yozing.\n"
+                "Stiker yoki GIF’ga **reply** qilib `/addsticker teg` deb yozing (yoki `/admin` -> 🎭 Stikerlar dan foydalaning).\n"
                 "Masalan: `/addsticker love` yoki `/addsticker blush` yoki `/addsticker laugh`\n"
                 f"Mavjud teglar: {existing}",
                 parse_mode="Markdown",
             )
             return
-        await asyncio.to_thread(engine.add_sticker, tag, replied.sticker.file_id, message.from_user.id)
-        await message.answer(f"✅ Stiker saqlandi (`{tag}`)! Endi Jishuka uni o'rni kelganda ishlatadi 😉", parse_mode="Markdown")
+        await asyncio.to_thread(engine.add_sticker, tag, replied_fid, message.from_user.id, replied_type)
+        kind_label = "GIF stiker" if replied_type == "animation" else "Stiker"
+        await message.answer(
+            f"✅ {kind_label} saqlandi (`{tag}`)! Endi Jishuka uni o'rni kelganda ishlatadi 😉",
+            parse_mode="Markdown",
+        )
 
     @dp.message(Command("reset"))
     async def cmd_reset(message: Message) -> None:
@@ -1020,6 +1146,22 @@ async def main() -> None:
     async def handle_video(message: Message) -> None:
         if not await _check_access(message, engine) or not message.from_user:
             return
+        if message.animation is not None and message.from_user.id in pending_sticker_tag:
+            tag = pending_sticker_tag[message.from_user.id]
+            await asyncio.to_thread(
+                engine.add_sticker, tag, message.animation.file_id, message.from_user.id, "animation"
+            )
+            tags_map = await asyncio.to_thread(engine.list_sticker_tags)
+            cnt = tags_map.get(tag, 1)
+            done_markup = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="✅ Tugatish", callback_data="admin:st_done")]]
+            )
+            await message.answer(
+                f"✅ GIF stiker saqlandi (`{tag}`: jami {cnt} ta). Yana tashlashingiz yoki tugatishingiz mumkin:",
+                reply_markup=done_markup,
+                parse_mode="Markdown",
+            )
+            return
         if not _should_reply_in_group(message, bot_id, bot_username):
             return
         media_obj = message.video or message.video_note or message.animation
@@ -1102,6 +1244,22 @@ async def main() -> None:
     @dp.message(F.sticker)
     async def handle_sticker(message: Message) -> None:
         if not await _check_access(message, engine) or not message.from_user or not message.sticker:
+            return
+        if message.from_user.id in pending_sticker_tag:
+            tag = pending_sticker_tag[message.from_user.id]
+            await asyncio.to_thread(
+                engine.add_sticker, tag, message.sticker.file_id, message.from_user.id, "sticker"
+            )
+            tags_map = await asyncio.to_thread(engine.list_sticker_tags)
+            cnt = tags_map.get(tag, 1)
+            done_markup = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="✅ Tugatish", callback_data="admin:st_done")]]
+            )
+            await message.answer(
+                f"✅ Stiker saqlandi (`{tag}`: jami {cnt} ta). Yana tashlashingiz yoki tugatishingiz mumkin:",
+                reply_markup=done_markup,
+                parse_mode="Markdown",
+            )
             return
         is_group = _is_group_chat(message)
         if is_group and not (

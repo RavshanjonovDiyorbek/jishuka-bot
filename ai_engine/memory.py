@@ -247,6 +247,7 @@ class MemoryStore:
                 CREATE TABLE IF NOT EXISTS stickers (
                     tag TEXT NOT NULL,
                     file_id TEXT PRIMARY KEY,
+                    media_type TEXT DEFAULT 'sticker',
                     added_by BIGINT,
                     created_at TEXT NOT NULL
                 )
@@ -259,6 +260,7 @@ class MemoryStore:
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS valence DOUBLE PRECISION DEFAULT 0.3",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS tension DOUBLE PRECISION DEFAULT 0.0",
                 "ALTER TABLE messages ADD COLUMN IF NOT EXISTS chat_id BIGINT DEFAULT 0",
+                "ALTER TABLE stickers ADD COLUMN IF NOT EXISTS media_type TEXT DEFAULT 'sticker'",
                 "CREATE INDEX IF NOT EXISTS idx_messages_user_chat_id ON messages (user_id, chat_id, id DESC)",
             ]
             for stmt in stmts:
@@ -362,6 +364,7 @@ class MemoryStore:
                         CREATE TABLE IF NOT EXISTS stickers (
                             tag TEXT NOT NULL,
                             file_id TEXT PRIMARY KEY,
+                            media_type TEXT DEFAULT 'sticker',
                             added_by INTEGER,
                             created_at TEXT NOT NULL
                         );
@@ -383,6 +386,10 @@ class MemoryStore:
                 msg_cols = self._sqlite_columns("messages")
                 if "chat_id" not in msg_cols:
                     self._exec("ALTER TABLE messages ADD COLUMN chat_id INTEGER DEFAULT 0")
+
+                sticker_cols = self._sqlite_columns("stickers")
+                if "media_type" not in sticker_cols:
+                    self._exec("ALTER TABLE stickers ADD COLUMN media_type TEXT DEFAULT 'sticker'")
 
                 self._exec(
                     "CREATE INDEX IF NOT EXISTS idx_messages_user_chat_id ON messages (user_id, chat_id, id DESC)"
@@ -745,26 +752,57 @@ class MemoryStore:
             (_utc_now(), lore_id),
         )
 
-    def add_sticker(self, tag: str, file_id: str, added_by: int) -> None:
-        """Save a sticker file_id under a mood/expression tag."""
+    def add_sticker(
+        self,
+        tag: str,
+        file_id: str,
+        added_by: int,
+        media_type: str = "sticker",
+    ) -> None:
+        """Save a sticker or GIF animation file_id under a mood/expression tag."""
         clean_tag = tag.strip().lower()
+        clean_type = media_type.strip().lower() if media_type else "sticker"
+        if clean_type not in {"sticker", "animation"}:
+            clean_type = "sticker"
         if not clean_tag or not file_id:
             return
         self._exec(
             """
-            INSERT INTO stickers (tag, file_id, added_by, created_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT (file_id) DO UPDATE SET tag = excluded.tag
+            INSERT INTO stickers (tag, file_id, media_type, added_by, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (file_id) DO UPDATE SET tag = excluded.tag, media_type = excluded.media_type
             """,
-            (clean_tag, file_id, added_by, _utc_now()),
+            (clean_tag, file_id, clean_type, added_by, _utc_now()),
         )
+
+    def get_random_sticker_item(self, tag: str) -> dict[str, str] | None:
+        """Pick a random saved sticker or GIF animation item matching tag."""
+        rows = self._fetchall(
+            "SELECT file_id, COALESCE(media_type, 'sticker') AS media_type FROM stickers WHERE tag = ?",
+            (tag.strip().lower(),),
+        )
+        if not rows:
+            return None
+        chosen = random.choice(rows)
+        mtype = str(chosen.get("media_type") or "sticker").strip().lower() or "sticker"
+        return {"file_id": str(chosen["file_id"]), "media_type": mtype}
 
     def get_random_sticker(self, tag: str) -> str | None:
         """Pick a random sticker file_id matching tag."""
-        rows = self._fetchall("SELECT file_id FROM stickers WHERE tag = ?", (tag.strip().lower(),))
-        if not rows:
-            return None
-        return str(random.choice(rows)["file_id"])
+        item = self.get_random_sticker_item(tag)
+        return item["file_id"] if item else None
+
+    def delete_stickers_by_tag(self, tag: str) -> int:
+        """Delete all saved stickers/GIFs under a tag and return count deleted."""
+        clean_tag = tag.strip().lower()
+        if not clean_tag:
+            return 0
+        with self._lock:
+            row = self._fetchone("SELECT COUNT(*) AS cnt FROM stickers WHERE tag = ?", (clean_tag,))
+            count = int(row["cnt"]) if row else 0
+            if count > 0:
+                self._exec("DELETE FROM stickers WHERE tag = ?", (clean_tag,))
+            return count
 
     def list_sticker_tags(self) -> dict[str, int]:
         """Return counts of saved stickers per tag."""
