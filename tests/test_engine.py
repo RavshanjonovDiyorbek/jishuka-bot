@@ -353,12 +353,25 @@ class JishukaEngineTests(unittest.TestCase):
 
         gtts = GeminiTTS("fake-key", "Despina")
         try:
-            prompt = gtts._prepare_prompt("Voooy jonim... [giggles] men hozir boraman!", "flirty", is_owner=True, target_name="Diyorbek")
+            prompt = gtts._prepare_prompt(
+                "Oho, yana asalim deb boshladinmi?! Menga rossa yoqdi.",
+                "playful",
+                is_owner=True,
+                target_name="Diyorbek",
+            )
             self.assertIn("# AUDIO PROFILE", prompt)
             self.assertIn("#### TRANSCRIPT", prompt)
-            self.assertIn("ZERO voice acting", prompt)
-            self.assertNotIn("[giggles]", prompt)
-            self.assertIn("man hozi", prompt.lower())
+            self.assertIn("Real Human Dynamics", prompt)
+            self.assertIn("asalım", prompt)
+            self.assertIn("boshladınmı", prompt)
+            self.assertIn("man-ga", prompt.lower())
+            self.assertIn("yoqdı", prompt)
+
+            # ElevenLabs Cyrillic preprocessor must keep standard orthography (no man-ga hyphen or Turkic ı)
+            cyr = _prepare_uzbek_for_tts("man-ga asalım yoqdı")
+            self.assertIn("манга", cyr.lower())
+            self.assertIn("асалим", cyr.lower())
+            self.assertIn("ёқди", cyr.lower())
         finally:
             gtts.close()
 

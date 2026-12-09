@@ -57,6 +57,7 @@ def _case_repl(replacement: str):
 _TASHKENT_WHOLE_SWAPS: list[tuple[re.Pattern[str], Any]] = [
     (re.compile(r"\bnima qilyapsan\b", re.IGNORECASE), _case_repl("nima qivossan")),
     (re.compile(r"\boz\s*gina shirin so'zlarim bilan\b", re.IGNORECASE), _case_repl("hozi")),
+    (re.compile(r"\bbo'lib qolibdi\b", re.IGNORECASE), _case_repl("bo'p qopti")),
     (re.compile(r"\bbo'lib qolgan edim\b", re.IGNORECASE), _case_repl("bo'p qoluvdim")),
     (re.compile(r"\baytib yuboribman\b", re.IGNORECASE), _case_repl("etvoribman")),
     (re.compile(r"\baytib yubor\b", re.IGNORECASE), _case_repl("etvor")),
@@ -203,12 +204,12 @@ KOTIB_VOICES: list[tuple[str, str]] = [
 ]
 
 MOOD_VOCAL_DIRECTIONS: dict[str, str] = {
-    "playful": "Light, casual everyday smile in the voice, calm and unhurried, zero theatrical bounce",
-    "flirty": "Soft, warm, close-mic quiet evening tone, relaxed low pitch, gentle downward inflection at sentence ends",
-    "warm": "Calm, caring, relaxed everyday phone-call warmth, completely natural and unscripted",
-    "confident": "Clear, composed, matter-of-fact casual confidence without announcer energy",
-    "battle": "Focused, slightly brisk conversational pace, steady and grounded",
-    "annoyed": "Mildly tired, dry casual pout, flat low-key tone without overacting",
+    "playful": "Quick, cheeky, genuinely amused and teasing — audible real smile, brisk lively tempo on the opening question, then a playful drop at the end",
+    "flirty": "Warm, close-mic affectionate softness — unhurried, tender, dropping lower and quieter on the final words",
+    "warm": "Sincere, caring, relaxed and attentive — warm everyday empathy with natural pitch movement",
+    "confident": "Crisp, upbeat, self-assured and energetic — lively pace, bright natural conviction",
+    "battle": "Fast, fiery, bold and excited — sharp focus and high spontaneous energy",
+    "annoyed": "Cool, dry, slightly unimpressed pout — ZERO smile, shorter pauses, crisp matter-of-fact tone",
 }
 
 # Telephone-acoustics DSP chain: natural smartphone mic warmth without metallic 3kHz boost or dynaudnorm
@@ -280,6 +281,36 @@ def _latin_to_cyrillic_uz(text: str) -> str:
     return "".join(out)
 
 
+def _normalize_standard_uzbek_orthography(text: str) -> str:
+    """Undo Gemini-only dotless-ı and man-ga/san-ga hyphens for Cyrillic & third-party TTS engines."""
+    out = text.replace("ı", "i").replace("İ", "I")
+    out = re.sub(r"\bman-ga\b", _case_repl("manga"), out, flags=re.IGNORECASE)
+    out = re.sub(r"\bsan-ga\b", _case_repl("sanga"), out, flags=re.IGNORECASE)
+    return out
+
+
+_GEMINI_PHONETIC_FIXES: list[tuple[re.Pattern[str], Any]] = [
+    (re.compile(r"\bmanga\b", re.IGNORECASE), _case_repl("man-ga")),
+    (re.compile(r"\bsanga\b", re.IGNORECASE), _case_repl("san-ga")),
+    (re.compile(r"\basalim([a-z'-]*)\b", re.IGNORECASE), lambda m: ("Asalım" if m.group(0)[0].isupper() else "asalım") + m.group(1)),
+    (re.compile(r"\bjonim([a-z'-]*)\b", re.IGNORECASE), lambda m: ("Jonım" if m.group(0)[0].isupper() else "jonım") + m.group(1)),
+    (re.compile(r"\bo'zim([a-z'-]*)\b", re.IGNORECASE), lambda m: ("O'zım" if m.group(0)[0].isupper() else "o'zım") + m.group(1)),
+    (re.compile(r"\bo'zin([a-z'-]*)\b", re.IGNORECASE), lambda m: ("O'zın" if m.group(0)[0].isupper() else "o'zın") + m.group(1)),
+    (re.compile(r"\btilin([a-z'-]*)\b", re.IGNORECASE), lambda m: ("Tilın" if m.group(0)[0].isupper() else "tilın") + m.group(1)),
+    (re.compile(r"\byoqdi\b", re.IGNORECASE), _case_repl("yoqdı")),
+    (re.compile(r"\bqoldi\b", re.IGNORECASE), _case_repl("qoldı")),
+    (re.compile(r"\bboshladinmi\b", re.IGNORECASE), _case_repl("boshladınmı")),
+]
+
+
+def _apply_gemini_uzbek_phonetics(text: str) -> str:
+    """Apply Gemini-specific Turkic ı & hyphenated man-ga/san-ga phonetics after standard cleaning."""
+    out = text
+    for pat, repl in _GEMINI_PHONETIC_FIXES:
+        out = pat.sub(repl, out)
+    return out
+
+
 def _clean_text_segment(segment: str) -> str:
     cleaned = _URL_RE.sub("", segment)
     cleaned = cleaned.replace("~", "...")
@@ -287,6 +318,7 @@ def _clean_text_segment(segment: str) -> str:
     cleaned = _EMOJI_RE.sub(" ", cleaned)
     cleaned = _APOSTROPHE_RE.sub("'", cleaned)
     cleaned = _ELONGATED_RE.sub(r"\1\1", cleaned)
+    cleaned = _normalize_standard_uzbek_orthography(cleaned)
     cleaned = to_tashkent_spoken(cleaned)
     cleaned = _apply_lore_phonetics(cleaned)
 
@@ -320,6 +352,7 @@ def _clean_uzbek_latin_for_speech(text: str) -> str:
     seg = _EMOJI_RE.sub(" ", seg)
     seg = _APOSTROPHE_RE.sub("'", seg)
     seg = _ELONGATED_RE.sub(r"\1\1", seg)
+    seg = _normalize_standard_uzbek_orthography(seg)
     seg = to_tashkent_spoken(seg)
     seg = _apply_lore_phonetics(seg)
     words: list[str] = []
@@ -728,8 +761,9 @@ class GeminiTTS:
         energy_note: str = "",
         tension: float = 0.0,
     ) -> str:
-        """Build Anti-Acting Director's Notes preserving Tashkent spoken Uzbek and stripping cartoon tags."""
+        """Build dynamic Real-Human Director's Notes with Turkic ı & man-ga/san-ga Gemini phonetics."""
         transcript = _clean_uzbek_latin_for_speech(text)
+        transcript = _apply_gemini_uzbek_phonetics(transcript)
         transcript = (
             transcript.replace("o'", "oʻ")
             .replace("O'", "Oʻ")
@@ -742,21 +776,21 @@ class GeminiTTS:
         mood_dir = MOOD_VOCAL_DIRECTIONS.get(mood, MOOD_VOCAL_DIRECTIONS["playful"])
         extra_dyn = []
         if tension >= 0.35:
-            extra_dyn.append("mild dry pouting edge")
+            extra_dyn.append("subtle hurt or pouting edge")
         if energy_note:
             extra_dyn.append(energy_note)
         dyn_suffix = f" ({'; '.join(extra_dyn)})" if extra_dyn else ""
 
         return (
-            "Read ONLY the Uzbek line under #### TRANSCRIPT. Never read headers or directions aloud.\n\n"
+            "Read ONLY the Uzbek lines under #### TRANSCRIPT. Never read headers or directions aloud.\n\n"
             "# AUDIO PROFILE\n"
-            "21-year-old native Tashkent Uzbek girl speaking casually on her phone. Natural middle-low female timbre, relaxed jaw, effortless everyday voice.\n\n"
+            "21-year-old native Tashkent Uzbek girl recording a spontaneous Telegram voice note. Expressive, genuinely alive human voice — never an announcer, never a robot, never monotonous.\n\n"
             "## THE SCENE\n"
-            f"Quiet room, casual real-life phone/Telegram voice note to {target_name}. Completely unscripted — NOT a voiceover, NOT a commercial, NOT an anime dub.\n\n"
+            f"Real-life spontaneous voice message on a smartphone for {target_name}. Natural human energy that reacts to the actual meaning of each sentence.\n\n"
             "### DIRECTOR'S NOTES\n"
-            "- Anti-Acting Rule: ZERO voice acting, ZERO bubbly announcer energy, ZERO theatrical pitch jumps or fake giggles. Keep pitch contour flat, calm, and understated like a real casual phone call.\n"
-            "- Uzbek Rhythm & Phonetics: Strict syllable-timed Tashkent Uzbek cadence (equal syllable timing, NEVER American stress-timed bounce or English schwa vowel reduction). Use soft unaspirated 't', 'p', 'k' (no English air puff), authentic back uvular 'q' and 'gʻ', and soft rounded 'oʻ'.\n"
-            f"- Pacing & Ending: {mood_dir}{dyn_suffix}. Smooth natural conversational flow (~1.05x casual speed), brief micro-breath only at commas/ellipses, and let the voice drop gently into a soft, relaxed lower pitch on the final word of each sentence.\n\n"
+            "- Real Human Dynamics (NOT Monotone, NOT Cartoon): Speak like a real person whose energy shifts naturally BETWEEN sentences! Deliver exclamations and teasing questions (\"?!\") with lively, quick, smiling spontaneity (~1.12x pace), pause briefly at \"...\", and then soften naturally into a warmer, closer, relaxed tone on intimate or concluding statements.\n"
+            f"- Match the Mood: \"{mood_dir}{dyn_suffix}\"\n"
+            "- Authentic Uzbek Phonetics: Syllable-timed Tashkent Uzbek rhythm. Pronounce 'ı' as a short, unrounded central-back Turkic vowel /ɯ/ (NEVER stretch 'asalım' or 'yoqdı' into English 'ee'!). Pronounce hyphenated 'man-ga' and 'san-ga' smoothly as single Uzbek words /mɑnɡɑ/ and /sɑnɡɑ/ with a soft voiced 'g'. Use unaspirated 't', 'p', 'k' and deep uvular 'q' and 'gʻ'.\n\n"
             "#### TRANSCRIPT\n"
             f"{transcript}"
         )
