@@ -1190,3 +1190,116 @@ class JishukaEngine:
     def reset(self, user_id: int) -> None:
         """Reset all stored memory and affinity for a user."""
         self.memory.reset_user(user_id)
+
+    def add_managed_channel(
+        self,
+        chat_id: int,
+        title: str,
+        username: str,
+        chat_type: str,
+        added_by: int,
+        auto_comment: int = 1,
+        news_enabled: int = 1,
+    ) -> None:
+        """Register an admin-owned channel or group."""
+        self.memory.upsert_managed_channel(
+            chat_id, title, username, chat_type, added_by, auto_comment=auto_comment, news_enabled=news_enabled
+        )
+
+    def remove_managed_channel(self, chat_id: int) -> bool:
+        """Unregister a channel or group."""
+        return self.memory.remove_managed_channel(chat_id)
+
+    def get_managed_channel(self, chat_id: int) -> dict[str, Any] | None:
+        """Fetch managed channel/group record."""
+        return self.memory.get_managed_channel(chat_id)
+
+    def list_managed_channels(self, chat_type: str | None = None) -> list[dict[str, Any]]:
+        """List registered admin channels/groups."""
+        return self.memory.list_managed_channels(chat_type=chat_type)
+
+    def is_managed_channel(self, chat_id: int, require_auto_comment: bool = True) -> bool:
+        """Return True if chat_id is a registered admin channel."""
+        return self.memory.is_managed_channel(chat_id, require_auto_comment=require_auto_comment)
+
+    def update_managed_channel_flags(
+        self,
+        chat_id: int,
+        auto_comment: int | None = None,
+        news_enabled: int | None = None,
+    ) -> None:
+        """Toggle auto_comment or news_enabled for a managed channel."""
+        self.memory.update_managed_channel_flags(chat_id, auto_comment=auto_comment, news_enabled=news_enabled)
+
+    def generate_channel_comment(
+        self,
+        post_text: str,
+        channel_title: str = "",
+        media_bytes: bytes | None = None,
+        media_mime: str | None = None,
+    ) -> str | None:
+        """Generate an instant, witty first comment by Jishuka for a new channel post."""
+        if self.gemini is None:
+            return None
+        cleaned_post = (post_text or "").strip()
+        if not cleaned_post and not (media_bytes and media_mime):
+            return None
+
+        system_prompt = (
+            "Sen Jishukasan — 21 yoshli Toshkentlik aqlli, sho'x, o'ziga ishongan qiz (Overgeared / Bow Saint). "
+            "Hozir adminning Telegram kanalidagi yangi post ostiga BIRINCHI bo'lib qisqa, jonli kommentariya yozyapsan.\n"
+            "QOIDALAR:\n"
+            "- Faqat 1-2 ta tabiiy, o'tkir, samimiy yoki hazilkash o'zbekcha gap yoz (uzun maqola yozma).\n"
+            "- Toza Toshkent og'zaki/jonli uslubida yoz, kitobiy rasmiylik va reklamadek gaplar bo'lmasin.\n"
+            "- Postdagi fikrga aniq munosabat bildir (yo'q narsani to'qima).\n"
+            "- Hech qanday [mood:...], [react:...], <voice> yoki <media_note> tegi qo'yma — faqat toza kommentariya matni yoz."
+        )
+        title_part = f"Kanal: {channel_title}\n" if channel_title else ""
+        if cleaned_post:
+            user_prompt = f"{title_part}Yangi kanal posti:\n{cleaned_post[:2000]}\n\nShu post ostiga birinchi kommentariya yoz:"
+        else:
+            user_prompt = f"{title_part}Kanalga rasm joylandi. Shu rasmga qarab qisqa va jonli birinchi kommentariya yoz:"
+
+        raw = self.gemini.generate_reply(
+            system_prompt,
+            [],
+            user_prompt,
+            media_bytes=media_bytes,
+            media_mime=media_mime,
+        )
+        if not raw:
+            return None
+        parsed = parse_dual_reply(raw)
+        comment = sanitize_uzbek_reply(str(parsed.get("text") or raw))
+        return comment[:500] if comment else None
+
+    def generate_daily_ai_news(self, local_date_str: str) -> str | None:
+        """Generate a daily high-signal Google, Antigravity & AI news digest in Uzbek via Google Search."""
+        if self.gemini is None:
+            return None
+        system_prompt = (
+            "Sen Jishukasan — AI va texnologiya yangiliklarini chuqur tushunadigan zamonaviy mutaxassis qiz. "
+            "Telegram kanali uchun har kuni kechqurun (23:59) kunning eng sifatli, tekshirilgan AI yangiliklari dayjestini tayyorlaysan.\n"
+            "QOIDALAR:\n"
+            "- Faqat Google Search orqali topilgan real, yangi va aniq faktlarni yoz — HECH QACHON uydirma/eski yangilik to'qima!\n"
+            "- Uslub: o'zbek tilida ravon, lo'nda, professional va o'qishli (bullet-pointlar bilan).\n"
+            "- Ikki asosiy bo'lim bo'lsin:\n"
+            "  1) 🌐 Google & Antigravity (Google DeepMind, Gemini, Google Antigravity, Google AI Studio / Vertex AI yangiliklari)\n"
+            "  2) 🤖 AI olamidagi eng muhim yangiliklar (OpenAI, Anthropic Claude, xAI, Meta, open-source AI, coding agentlar, yangi modellar va vositalar)\n"
+            "- Agar Google Antigravity bo'yicha bugun alohida yangilik chiqmagan bo'lsa, bor Google AI / Gemini yangiliklarini ber va buni halol qayd et.\n"
+            "- Jami matn 3400 belgidan oshmasin (Telegram limiti uchun). Teglar ([mood:...], <voice>) ISHLATMA."
+        )
+        user_prompt = (
+            f"Bugungi sana: {local_date_str}.\n"
+            f"Google Search orqali bugun ({local_date_str}) va oxirgi 24 soat ichida chiqqan eng muhim yangiliklarni qidir:\n"
+            "1) Google, Gemini, Google Antigravity IDE/platforma va Google AI bo'yicha yangiliklar;\n"
+            "2) Umumiy AI dunyosi (yangi LLM, coding AI, agentlar, OpenAI, Anthropic, open-source) bo'yicha eng sara 4-6 ta yangilik.\n\n"
+            f"Shular asosida chiroyli Telegram kanal posti yoz (sarlavha: '🚀 Kunlik AI & Google Yangiliklari — {local_date_str}')."
+        )
+        digest = self.gemini.generate_grounded_text(system_prompt, user_prompt, max_tokens=1600)
+        if not digest:
+            return None
+        cleaned = sanitize_uzbek_reply(digest) if "[mood:" in digest or "<voice" in digest else digest.strip()
+        if len(cleaned) > 3800:
+            cleaned = cleaned[:3790].rsplit("\n", 1)[0].rstrip() + "\n..."
+        return cleaned or None

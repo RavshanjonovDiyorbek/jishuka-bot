@@ -1,0 +1,161 @@
+"""Unit tests for admin-only managed channels, auto-commenter, and daily 23:59 AI news."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from unittest.mock import AsyncMock, MagicMock
+from zoneinfo import ZoneInfo
+
+from ai_engine import JishukaEngine
+from ai_engine.proactive import ProactiveEngine
+from config import Config
+
+
+class ChannelsAndNewsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.mkdtemp(prefix="jishuka_ch_test_")
+        self.db_path = os.path.join(self.tmp_dir, "test.db")
+        self.engine = JishukaEngine(self.db_path, owner_ids={8822727448}, timezone="Asia/Tashkent")
+
+    def tearDown(self) -> None:
+        self.engine.close()
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def test_managed_channels_crud_and_flags(self) -> None:
+        self.assertEqual(self.engine.list_managed_channels(), [])
+        self.assertFalse(self.engine.is_managed_channel(-100111222333))
+
+        self.engine.add_managed_channel(
+            chat_id=-100111222333,
+            title="Zeno AI Kanal",
+            username="zeno_ai",
+            chat_type="channel",
+            added_by=8822727448,
+        )
+        self.engine.add_managed_channel(
+            chat_id=-100444555666,
+            title="Zeno Guruh",
+            username="",
+            chat_type="group",
+            added_by=8822727448,
+        )
+
+        self.assertTrue(self.engine.is_managed_channel(-100111222333, require_auto_comment=True))
+        channels_only = self.engine.list_managed_channels("channel")
+        self.assertEqual(len(channels_only), 1)
+        self.assertEqual(channels_only[0]["title"], "Zeno AI Kanal")
+
+        # Toggle auto_comment off -> require_auto_comment=True returns False, require_auto_comment=False returns True
+        self.engine.update_managed_channel_flags(-100111222333, auto_comment=0, news_enabled=0)
+        self.assertFalse(self.engine.is_managed_channel(-100111222333, require_auto_comment=True))
+        self.assertTrue(self.engine.is_managed_channel(-100111222333, require_auto_comment=False))
+        ch = self.engine.get_managed_channel(-100111222333)
+        self.assertIsNotNone(ch)
+        assert ch is not None
+        self.assertEqual(int(ch["news_enabled"]), 0)
+
+        self.assertTrue(self.engine.remove_managed_channel(-100111222333))
+        self.assertFalse(self.engine.remove_managed_channel(-100111222333))
+
+    def test_generate_channel_comment_strips_tags(self) -> None:
+        stub = MagicMock()
+        stub.generate_reply.return_value = (
+            "[mood:playful] [react:🔥] Zo'r fikr ekan! <voice>Zo'r fikr ekan-ku!</voice>"
+        )
+        self.engine.gemini = stub
+
+        comment = self.engine.generate_channel_comment("Bugun Gemini 3.5 chiqdi!", channel_title="Tech Kanal")
+        self.assertEqual(comment, "Zo'r fikr ekan!")
+        stub.generate_reply.assert_called_once()
+
+    def test_generate_daily_ai_news_uses_grounded_text(self) -> None:
+        stub = MagicMock()
+        stub.generate_grounded_text.return_value = (
+            "🚀 Kunlik AI & Google Yangiliklari — 2026-12-09\n\n"
+            "🌐 Google & Antigravity: yangi yangilanish!\n"
+            "🤖 AI olami: yangi modellar!"
+        )
+        self.engine.gemini = stub
+
+        digest = self.engine.generate_daily_ai_news("2026-12-09")
+        self.assertIsNotNone(digest)
+        assert digest is not None
+        self.assertIn("2026-12-09", digest)
+        self.assertIn("Antigravity", digest)
+        stub.generate_grounded_text.assert_called_once()
+        _, user_prompt = stub.generate_grounded_text.call_args.args[:2]
+        self.assertIn("2026-12-09", user_prompt)
+        self.assertIn("Antigravity", user_prompt)
+
+    def test_daily_news_scheduler_2359_and_no_double_post(self) -> None:
+        self.engine.add_managed_channel(
+            chat_id=-100999888777,
+            title="Mening Kanalim",
+            username="mening_kanalim",
+            chat_type="channel",
+            added_by=8822727448,
+        )
+        stub = MagicMock()
+        stub.generate_grounded_text.return_value = "🚀 Kunlik AI yangiliklari tayyor!"
+        self.engine.gemini = stub
+
+        mock_bot = MagicMock()
+        mock_bot.send_message = AsyncMock()
+        cfg = Config(
+            bot_token="fake",
+            admin_ids={8822727448},
+            db_path=self.db_path,
+            database_url="",
+            gemini_api_key="fake",
+            gemini_api_keys=("fake",),
+            gemini_model="gemini-3.5-flash",
+            tts_provider="gemini",
+            gemini_tts_voice="Aoede",
+            elevenlabs_api_key="",
+            elevenlabs_voice_id="",
+            elevenlabs_model="",
+            kotib_api_key="",
+            kotib_voice="",
+            fish_api_key="",
+            fish_voice_id="",
+            dashboard_token="",
+            webhook_url="",
+            webhook_secret="",
+            timezone="Asia/Tashkent",
+            voice_mode="auto",
+            proactive_enabled=True,
+            port=None,
+        )
+        proactive = ProactiveEngine(self.engine, mock_bot, None, None, cfg)
+        tz = ZoneInfo("Asia/Tashkent")
+
+        async def _run() -> None:
+            # 22:00 local -> should NOT publish
+            dt_2200 = datetime(2026, 12, 9, 22, 0, tzinfo=tz)
+            sent_22 = await proactive._check_daily_news_unlocked(dt_2200)
+            self.assertEqual(sent_22, 0)
+            mock_bot.send_message.assert_not_called()
+
+            # 23:59 local -> should publish once
+            dt_2359 = datetime(2026, 12, 9, 23, 59, tzinfo=tz)
+            sent_2359 = await proactive._check_daily_news_unlocked(dt_2359)
+            self.assertEqual(sent_2359, 1)
+            mock_bot.send_message.assert_called_once()
+            self.assertEqual(self.engine.get_setting("last_ai_news_date"), "2026-12-09")
+
+            # Running again at 00:02 next day -> already published for 2026-12-09, no duplicate
+            dt_0002 = datetime(2026, 12, 10, 0, 2, tzinfo=tz)
+            sent_0002 = await proactive._check_daily_news_unlocked(dt_0002)
+            self.assertEqual(sent_0002, 0)
+            self.assertEqual(mock_bot.send_message.call_count, 1)
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main()

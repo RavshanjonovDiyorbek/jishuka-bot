@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -123,30 +123,104 @@ class ProactiveEngine:
                 logger.warning("Explicit reminder send failed for %s: %s", uid, err)
         return sent
 
+    async def _check_daily_news_unlocked(self, local_dt: datetime) -> int:
+        if local_dt.hour == 23 and local_dt.minute >= 59:
+            target_date = local_dt.strftime("%Y-%m-%d")
+        elif local_dt.hour == 0 and local_dt.minute <= 5:
+            target_date = (local_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+        else:
+            return 0
+
+        if self.engine.get_setting("last_ai_news_date", "") == target_date:
+            return 0
+
+        channels = [
+            c
+            for c in await asyncio.to_thread(self.engine.list_managed_channels, "channel")
+            if int(c.get("news_enabled", 1)) == 1
+        ]
+        if not channels:
+            return 0
+
+        digest = await asyncio.to_thread(self.engine.generate_daily_ai_news, target_date)
+        if not digest:
+            return 0
+
+        sent = 0
+        for ch in channels:
+            ch_id = int(ch["chat_id"])
+            try:
+                await self.bot.send_message(
+                    chat_id=ch_id,
+                    text=digest,
+                    disable_web_page_preview=True,
+                )
+                sent += 1
+            except Exception as err:
+                logger.warning("Daily AI news send failed for channel %s: %s", ch_id, err)
+        if sent > 0:
+            await asyncio.to_thread(self.engine.set_setting, "last_ai_news_date", target_date)
+        return sent
+
+    async def publish_ai_news_now(self) -> tuple[int, int, str | None]:
+        """Manually generate and publish daily AI news digest to all enabled admin channels."""
+        channels = [
+            c
+            for c in await asyncio.to_thread(self.engine.list_managed_channels, "channel")
+            if int(c.get("news_enabled", 1)) == 1
+        ]
+        if not channels:
+            return 0, 0, None
+        async with self._lock:
+            local_date = datetime.now(timezone.utc).astimezone(self._tz).strftime("%Y-%m-%d")
+            digest = await asyncio.to_thread(self.engine.generate_daily_ai_news, local_date)
+            if not digest:
+                return 0, len(channels), None
+            sent = 0
+            for ch in channels:
+                ch_id = int(ch["chat_id"])
+                try:
+                    await self.bot.send_message(
+                        chat_id=ch_id,
+                        text=digest,
+                        disable_web_page_preview=True,
+                    )
+                    sent += 1
+                except Exception as err:
+                    logger.warning("Manual AI news send failed for channel %s: %s", ch_id, err)
+            if sent > 0:
+                await asyncio.to_thread(self.engine.set_setting, "last_ai_news_date", local_date)
+            return sent, len(channels), digest
+
     async def check_reminders_once(self) -> int:
-        """Check and deliver due exact-time explicit reminders (bypasses quiet hours & streak)."""
+        """Check due explicit reminders and the 23:59 daily AI news schedule."""
         if self._lock.locked():
             return 0
         async with self._lock:
-            now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            now_utc = datetime.now(timezone.utc)
+            now_iso = now_utc.isoformat(timespec="seconds")
+            local_dt = now_utc.astimezone(self._tz)
             voice_mode = self.engine.get_setting("voice_mode", self.cfg.voice_mode)
-            return await self._check_reminders_unlocked(now_iso, voice_mode)
+            sent = await self._check_reminders_unlocked(now_iso, voice_mode)
+            sent += await self._check_daily_news_unlocked(local_dt)
+            return sent
 
     async def check_and_send_once(self) -> int:
-        """Run reminders and proactive check-in cycle (returns number of messages sent)."""
+        """Run reminders, daily AI news, and proactive check-in cycle."""
         if self._lock.locked():
             return 0
 
         async with self._lock:
             now_utc = datetime.now(timezone.utc)
             now_iso = now_utc.isoformat(timespec="seconds")
+            local_dt = now_utc.astimezone(self._tz)
             voice_mode = self.engine.get_setting("voice_mode", self.cfg.voice_mode)
             sent_count = await self._check_reminders_unlocked(now_iso, voice_mode)
+            sent_count += await self._check_daily_news_unlocked(local_dt)
 
             if not self._is_enabled():
                 return sent_count
 
-            local_dt = now_utc.astimezone(self._tz)
             if self._is_quiet_hours(local_dt):
                 return sent_count
 

@@ -15,6 +15,7 @@ from aiogram.filters import Command
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
+    ChatMemberUpdated,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
@@ -79,13 +80,59 @@ def _build_admin_keyboard(voice_on: bool) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text="🎭 Stikerlar", callback_data="admin:stickers"),
-                InlineKeyboardButton(text="📢 E'lon yuborish", callback_data="admin:broadcast_help"),
+                InlineKeyboardButton(text="📢 Kanallar", callback_data="admin:channels"),
             ],
             [
+                InlineKeyboardButton(text="📢 E'lon yuborish", callback_data="admin:broadcast_help"),
                 InlineKeyboardButton(text="🔄 Yangilash", callback_data="admin:refresh"),
             ],
         ]
     )
+
+
+def _build_channels_menu(engine: JishukaEngine) -> tuple[str, InlineKeyboardMarkup]:
+    channels = engine.list_managed_channels()
+    lines: list[str] = []
+    rows: list[list[InlineKeyboardButton]] = []
+    for ch in channels:
+        cid = int(ch["chat_id"])
+        ctype = str(ch.get("chat_type") or "channel")
+        icon = "📢" if ctype == "channel" else "👥"
+        title = str(ch.get("title") or cid)
+        uname = f" (@{ch['username']})" if ch.get("username") else ""
+        c_on = int(ch.get("auto_comment", 1)) == 1
+        n_on = int(ch.get("news_enabled", 1)) == 1
+        if ctype == "channel":
+            lines.append(
+                f"{icon} **{title}**{uname} (`{cid}`)\n"
+                f"   • Kament: {'✅' if c_on else '❌'} | 23:59 AI yangilik: {'✅' if n_on else '❌'}"
+            )
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"💬 {title[:12]}: {'ON' if c_on else 'OFF'}",
+                        callback_data=f"admin:ch_toggle_comment:{cid}",
+                    ),
+                    InlineKeyboardButton(
+                        text=f"📰 {title[:12]}: {'ON' if n_on else 'OFF'}",
+                        callback_data=f"admin:ch_toggle_news:{cid}",
+                    ),
+                ]
+            )
+        else:
+            lines.append(f"{icon} **{title}**{uname} (`{cid}`)")
+
+    body = "\n".join(lines) if lines else "_Hozircha ulangan kanal yoki guruh yo'q._"
+    text = (
+        "📢 **Admin Kanallar & Guruhlar Boshqaruvi**\n\n"
+        f"{body}\n\n"
+        "• Botni o'zingizning kanalingizga (admin qilib) va bog'langan kommentariya guruhiga qo'shing.\n"
+        "• Avvalroq qo'shilgan kanalni ulash uchun: `/setchannel @kanal_nomi` (yoki kanal postiga reply qilib `/setchannel`).\n"
+        "• O'chirish: `/delchannel CHAT_ID`"
+    )
+    rows.append([InlineKeyboardButton(text="📰 Hozir AI yangilik tashlash", callback_data="admin:send_ainews")])
+    rows.append([InlineKeyboardButton(text="◀️ Orqaga", callback_data="admin:stats")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _build_stickers_menu(engine: JishukaEngine) -> tuple[str, InlineKeyboardMarkup]:
@@ -834,6 +881,41 @@ async def main() -> None:
             await callback.answer(f"🗑 '{tag}' dan {deleted} ta o'chirildi!")
             st_text, st_markup = await asyncio.to_thread(_build_stickers_menu, engine)
             await callback.message.edit_text(st_text, reply_markup=st_markup, parse_mode="Markdown")
+        elif action == "channels":
+            await callback.answer()
+            ch_text, ch_markup = await asyncio.to_thread(_build_channels_menu, engine)
+            await callback.message.edit_text(ch_text, reply_markup=ch_markup, parse_mode="Markdown")
+        elif action.startswith("ch_toggle_comment:"):
+            cid = int(action.split(":", 1)[1])
+            ch = await asyncio.to_thread(engine.get_managed_channel, cid)
+            if not ch:
+                await callback.answer("Kanal topilmadi!", show_alert=True)
+                return
+            new_val = 0 if int(ch.get("auto_comment", 1)) == 1 else 1
+            await asyncio.to_thread(engine.update_managed_channel_flags, cid, auto_comment=new_val)
+            await callback.answer("Avto-kament: ON" if new_val else "Avto-kament: OFF")
+            ch_text, ch_markup = await asyncio.to_thread(_build_channels_menu, engine)
+            await callback.message.edit_text(ch_text, reply_markup=ch_markup, parse_mode="Markdown")
+        elif action.startswith("ch_toggle_news:"):
+            cid = int(action.split(":", 1)[1])
+            ch = await asyncio.to_thread(engine.get_managed_channel, cid)
+            if not ch:
+                await callback.answer("Kanal topilmadi!", show_alert=True)
+                return
+            new_val = 0 if int(ch.get("news_enabled", 1)) == 1 else 1
+            await asyncio.to_thread(engine.update_managed_channel_flags, cid, news_enabled=new_val)
+            await callback.answer("23:59 AI yangilik: ON" if new_val else "23:59 AI yangilik: OFF")
+            ch_text, ch_markup = await asyncio.to_thread(_build_channels_menu, engine)
+            await callback.message.edit_text(ch_text, reply_markup=ch_markup, parse_mode="Markdown")
+        elif action == "send_ainews":
+            await callback.answer("AI yangiliklari qidirilmoqda...", show_alert=False)
+            sent, total, _ = await proactive.publish_ai_news_now()
+            if total == 0:
+                await callback.message.answer("Avval kamida bitta kanal ulang (`/setchannel @kanal`).", parse_mode="Markdown")
+            elif sent > 0:
+                await callback.message.answer(f"🚀 Kunlik Google/Antigravity/AI yangiliklari {sent}/{total} ta kanalga yuborildi!")
+            else:
+                await callback.message.answer("Voy, hozir yangiliklarni yuborib bo'lmadi — bot kanalda admin ekanini tekshiring.")
         elif action == "broadcast_help":
             await callback.answer()
             await callback.message.edit_text(
@@ -1022,6 +1104,150 @@ async def main() -> None:
             "_(Bu havolani faqat o'zing ishlat — ichida kirish tokeni bor 🔒)_",
             parse_mode="Markdown",
         )
+
+    @dp.message(Command("channels"))
+    async def cmd_channels(message: Message) -> None:
+        if not await _check_access(message, engine):
+            return
+        ch_text, ch_markup = await asyncio.to_thread(_build_channels_menu, engine)
+        await message.answer(ch_text, reply_markup=ch_markup, parse_mode="Markdown")
+
+    @dp.message(Command("setchannel"))
+    async def cmd_setchannel(message: Message) -> None:
+        if not await _check_access(message, engine) or not message.from_user:
+            return
+        arg = (message.text or "").partition(" ")[2].strip()
+        replied = message.reply_to_message
+        target_chat: Any = None
+        fwd_origin_chat = getattr(getattr(replied, "forward_origin", None), "chat", None) if replied else None
+        if replied and fwd_origin_chat:
+            target_chat = fwd_origin_chat
+        elif replied and getattr(replied, "forward_from_chat", None):
+            target_chat = replied.forward_from_chat
+        elif replied and replied.sender_chat and replied.sender_chat.type == ChatType.CHANNEL:
+            target_chat = replied.sender_chat
+        elif arg:
+            try:
+                lookup = int(arg) if arg.lstrip("-").isdigit() else (arg if arg.startswith("@") else f"@{arg}")
+                target_chat = await bot.get_chat(lookup)
+            except Exception as err:
+                await message.answer(
+                    f"❌ Kanal topilmadi (`{err}`).\nBotni avval kanalga admin qilib qo'shing, keyin `/setchannel @kanal_nomi` yozing.",
+                    parse_mode="Markdown",
+                )
+                return
+
+        if target_chat is None:
+            await message.answer(
+                "Format: `/setchannel @kanal_nomi` (yoki `/setchannel -1001234567890` yoxud kanaldagi postga reply qilib `/setchannel`).",
+                parse_mode="Markdown",
+            )
+            return
+
+        ctype_str = str(getattr(target_chat, "type", "channel") or "channel").lower()
+        ctype = "channel" if "channel" in ctype_str else "group"
+        title = str(getattr(target_chat, "title", "") or target_chat.id)
+        username = str(getattr(target_chat, "username", "") or "")
+        await asyncio.to_thread(
+            engine.add_managed_channel, target_chat.id, title, username, ctype, message.from_user.id
+        )
+        await message.answer(
+            f"✅ Ulandi: **{title}** (`{target_chat.id}`, turi: `{ctype}`)\n"
+            "• Yangi postlarga birinchilardan bo'lib komment yozadi;\n"
+            "• Har kuni 23:59 da Google/Antigravity/AI yangiliklarini tashlaydi!",
+            parse_mode="Markdown",
+        )
+
+    @dp.message(Command("delchannel"))
+    async def cmd_delchannel(message: Message) -> None:
+        if not await _check_access(message, engine) or not message.text:
+            return
+        raw_id = message.text.partition(" ")[2].strip()
+        if not raw_id.lstrip("-").isdigit():
+            await message.answer("Format: `/delchannel -1001234567890`", parse_mode="Markdown")
+            return
+        removed = await asyncio.to_thread(engine.remove_managed_channel, int(raw_id))
+        if removed:
+            await message.answer(f"🗑 Kanal/guruh ro'yxatdan o'chirildi: `{raw_id}`", parse_mode="Markdown")
+        else:
+            await message.answer(f"Ro'yxatda topilmadi: `{raw_id}`", parse_mode="Markdown")
+
+    @dp.message(Command("ainews"))
+    async def cmd_ainews(message: Message) -> None:
+        if not await _check_access(message, engine):
+            return
+        wait_msg = await message.answer("🌐 Bugungi Google, Antigravity va AI yangiliklari yig'ilmoqda...")
+        sent, total, _ = await proactive.publish_ai_news_now()
+        if total == 0:
+            await wait_msg.edit_text("Hali hech qanday kanal ulanmagan! Botni kanalingizga qo'shing yoki `/setchannel @kanal` yozing.", parse_mode="Markdown")
+        elif sent > 0:
+            await wait_msg.edit_text(f"✅ Kunlik AI yangiliklari {sent}/{total} ta kanalga yuborildi! 🚀")
+        else:
+            await wait_msg.edit_text("❌ Yangilik yuborishda xatolik bo'ldi — bot kanalda post yozish huquqiga ega admin ekanini tekshiring.")
+
+    @dp.my_chat_member()
+    async def handle_my_chat_member(event: ChatMemberUpdated) -> None:
+        if event.chat.type not in {ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL}:
+            return
+        new_status = str(event.new_chat_member.status)
+        if new_status in {"member", "administrator"}:
+            actor = event.from_user
+            if actor is None or not await asyncio.to_thread(engine.is_admin, actor.id):
+                logger.warning("Unauthorized user (%s) added bot to %s (%s); leaving.", getattr(actor, "id", None), event.chat.id, event.chat.title)
+                with suppress(Exception):
+                    await bot.leave_chat(event.chat.id)
+                return
+            ctype = "channel" if event.chat.type == ChatType.CHANNEL else "group"
+            await asyncio.to_thread(
+                engine.add_managed_channel,
+                event.chat.id,
+                event.chat.title or "",
+                event.chat.username or "",
+                ctype,
+                actor.id,
+            )
+            if ctype == "channel":
+                with suppress(Exception):
+                    await bot.send_message(
+                        chat_id=actor.id,
+                        text=(
+                            f"✅ **{event.chat.title or event.chat.id}** kanali muvaffaqiyatli ulandi!\n"
+                            "• Avto-kament ishlashi uchun botni kanalga **bog'langan kommentariya guruhiga** ham qo'shib qo'ying;\n"
+                            "• Har kuni kechqurun **23:59** da Google / Antigravity / AI yangiliklari avtomatik joylanadi 🚀"
+                        ),
+                        parse_mode="Markdown",
+                    )
+        elif new_status in {"left", "kicked"}:
+            await asyncio.to_thread(engine.remove_managed_channel, event.chat.id)
+
+    @dp.message(F.is_automatic_forward == True)
+    async def handle_channel_auto_forward(message: Message) -> None:
+        sender_chat = message.sender_chat
+        if sender_chat is None:
+            return
+        if not await asyncio.to_thread(engine.is_managed_channel, sender_chat.id, True):
+            return
+        post_text = (message.text or message.caption or "").strip()
+        photo_bytes: bytes | None = None
+        if message.photo:
+            try:
+                buf = io.BytesIO()
+                await bot.download(message.photo[-1], destination=buf)
+                photo_bytes = buf.getvalue()
+            except Exception as err:
+                logger.warning("Channel post photo download failed: %s", err)
+        if not post_text and not photo_bytes:
+            return
+        comment = await asyncio.to_thread(
+            engine.generate_channel_comment,
+            post_text,
+            sender_chat.title or "",
+            photo_bytes,
+            "image/jpeg" if photo_bytes else None,
+        )
+        if comment:
+            with suppress(Exception):
+                await message.reply(comment)
 
     @dp.message(F.new_chat_members)
     async def handle_new_members(message: Message) -> None:
@@ -1340,6 +1566,7 @@ async def main() -> None:
             await bot.set_webhook(
                 url=full_webhook,
                 secret_token=cfg.webhook_secret or None,
+                allowed_updates=dp.resolve_used_update_types(),
                 drop_pending_updates=False,
             )
             logger.info("Jishuka Webhook mode active at %s (port %s)", full_webhook, listen_port)
@@ -1355,7 +1582,7 @@ async def main() -> None:
             with suppress(Exception):
                 await bot.delete_webhook(drop_pending_updates=False)
             logger.info("Jishuka AI bot ishga tushmoqda (Polling mode)...")
-            await dp.start_polling(bot)
+            await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         proactive_task.cancel()
         with suppress(asyncio.CancelledError, Exception):

@@ -271,6 +271,18 @@ class MemoryStore:
                     created_at TEXT NOT NULL
                 )
                 """,
+                """
+                CREATE TABLE IF NOT EXISTS managed_channels (
+                    chat_id BIGINT PRIMARY KEY,
+                    title TEXT,
+                    username TEXT,
+                    chat_type TEXT DEFAULT 'channel',
+                    added_by BIGINT,
+                    auto_comment INTEGER DEFAULT 1,
+                    news_enabled INTEGER DEFAULT 1,
+                    created_at TEXT NOT NULL
+                )
+                """,
                 # Safe migrations for pre-existing tables
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS summary TEXT",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_user_msg_at TEXT",
@@ -396,6 +408,17 @@ class MemoryStore:
                             reminder_text TEXT NOT NULL,
                             remind_at TEXT NOT NULL,
                             done INTEGER DEFAULT 0,
+                            created_at TEXT NOT NULL
+                        );
+
+                        CREATE TABLE IF NOT EXISTS managed_channels (
+                            chat_id INTEGER PRIMARY KEY,
+                            title TEXT,
+                            username TEXT,
+                            chat_type TEXT DEFAULT 'channel',
+                            added_by INTEGER,
+                            auto_comment INTEGER DEFAULT 1,
+                            news_enabled INTEGER DEFAULT 1,
                             created_at TEXT NOT NULL
                         );
                         """
@@ -858,6 +881,88 @@ class MemoryStore:
         """Return counts of saved stickers per tag."""
         rows = self._fetchall("SELECT tag, COUNT(*) AS cnt FROM stickers GROUP BY tag ORDER BY tag ASC")
         return {str(r["tag"]): int(r["cnt"]) for r in rows}
+
+    def upsert_managed_channel(
+        self,
+        chat_id: int,
+        title: str,
+        username: str,
+        chat_type: str,
+        added_by: int,
+        auto_comment: int = 1,
+        news_enabled: int = 1,
+    ) -> None:
+        """Register or update an admin-owned Telegram channel or group."""
+        clean_type = "channel" if str(chat_type).lower() == "channel" else "group"
+        self._exec(
+            """
+            INSERT INTO managed_channels (chat_id, title, username, chat_type, added_by, auto_comment, news_enabled, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (chat_id) DO UPDATE SET
+                title = excluded.title,
+                username = excluded.username,
+                chat_type = excluded.chat_type,
+                added_by = excluded.added_by
+            """,
+            (
+                int(chat_id),
+                str(title or "")[:160],
+                str(username or "").lstrip("@")[:80],
+                clean_type,
+                int(added_by),
+                int(auto_comment),
+                int(news_enabled),
+                _utc_now(),
+            ),
+        )
+
+    def remove_managed_channel(self, chat_id: int) -> bool:
+        """Delete a managed channel/group row; return True if one existed."""
+        with self._lock:
+            existing = self._fetchone("SELECT chat_id FROM managed_channels WHERE chat_id = ?", (int(chat_id),))
+            if existing is None:
+                return False
+            self._exec("DELETE FROM managed_channels WHERE chat_id = ?", (int(chat_id),))
+            return True
+
+    def get_managed_channel(self, chat_id: int) -> dict[str, Any] | None:
+        """Return managed channel/group row or None."""
+        return self._fetchone("SELECT * FROM managed_channels WHERE chat_id = ?", (int(chat_id),))
+
+    def list_managed_channels(self, chat_type: str | None = None) -> list[dict[str, Any]]:
+        """List registered admin channels/groups, optionally filtered by chat_type."""
+        if chat_type:
+            return self._fetchall(
+                "SELECT * FROM managed_channels WHERE chat_type = ? ORDER BY created_at ASC",
+                (chat_type,),
+            )
+        return self._fetchall("SELECT * FROM managed_channels ORDER BY chat_type ASC, created_at ASC")
+
+    def is_managed_channel(self, chat_id: int, require_auto_comment: bool = True) -> bool:
+        """Return True if chat_id is a registered admin channel (and auto_comment is enabled if required)."""
+        row = self.get_managed_channel(chat_id)
+        if row is None:
+            return False
+        if require_auto_comment:
+            return int(row.get("auto_comment", 1)) == 1
+        return True
+
+    def update_managed_channel_flags(
+        self,
+        chat_id: int,
+        auto_comment: int | None = None,
+        news_enabled: int | None = None,
+    ) -> None:
+        """Toggle auto_comment and/or news_enabled flags for a managed channel."""
+        row = self.get_managed_channel(chat_id)
+        if row is None:
+            return
+        new_comment = int(row.get("auto_comment", 1)) if auto_comment is None else int(auto_comment)
+        new_news = int(row.get("news_enabled", 1)) if news_enabled is None else int(news_enabled)
+        self._exec(
+            "UPDATE managed_channels SET auto_comment = ?, news_enabled = ? WHERE chat_id = ?",
+            (new_comment, new_news, int(chat_id)),
+        )
 
     def search_messages(
         self,

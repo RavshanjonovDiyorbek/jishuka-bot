@@ -262,7 +262,7 @@ def _normalize_keys(api_key: str | list[str] | tuple[str, ...]) -> list[str]:
     return unique
 
 
-def _extract_grounding_domains(data: dict[str, Any]) -> list[str]:
+def _extract_grounding_domains(data: dict[str, Any], max_domains: int = 2) -> list[str]:
     candidates = data.get("candidates") or []
     if not candidates:
         return []
@@ -279,7 +279,7 @@ def _extract_grounding_domains(data: dict[str, Any]) -> list[str]:
         label = title if (title and "." in title) else host
         if label and label not in domains:
             domains.append(label)
-        if len(domains) >= 2:
+        if len(domains) >= max_domains:
             break
     return domains
 
@@ -589,6 +589,58 @@ class GeminiClient:
             return reply
         except (KeyError, IndexError, TypeError, AttributeError) as err:
             logger.warning("Unexpected Gemini response format: %s", err)
+            return None
+
+    def generate_grounded_text(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int = 1600,
+    ) -> str | None:
+        """Generate grounded long-form text (e.g., daily Google/Antigravity/AI news digest)."""
+        if not self.api_keys or not user_prompt.strip():
+            return None
+
+        base_payload: dict[str, Any] = {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt.strip()}]}],
+            "generationConfig": {
+                "temperature": 0.55,
+                "topP": 0.95,
+                "maxOutputTokens": max_tokens,
+            },
+        }
+        grounded_payload = dict(base_payload)
+        grounded_payload["tools"] = [{"google_search": {}}]
+
+        all_candidates = [self.model] + [m for m in _GEMINI_FALLBACK_MODELS if m != self.model]
+        news_timeout = httpx.Timeout(connect=5.0, read=45.0, write=15.0, pool=5.0)
+        data, status = self._post_generate_with_models(all_candidates, grounded_payload, timeout=news_timeout)
+        if data is None and status == 400:
+            logger.info("Grounded news search tool rejected (400); retrying without tools")
+            data, _ = self._post_generate_with_models(all_candidates, base_payload, timeout=news_timeout)
+        if data is None:
+            return None
+
+        try:
+            candidates = data.get("candidates") or []
+            if not candidates:
+                return None
+            parts = candidates[0].get("content", {}).get("parts", [])
+            texts = [
+                str(part["text"]).strip()
+                for part in parts
+                if isinstance(part, dict) and part.get("text") and not part.get("thought")
+            ]
+            reply = "\n".join(t for t in texts if t).strip()
+            if not reply:
+                return None
+            domains = _extract_grounding_domains(data, max_domains=4)
+            if domains:
+                reply = f"{reply}\n\n🔗 Manbalar: {', '.join(domains)}"
+            return reply
+        except (KeyError, IndexError, TypeError, AttributeError) as err:
+            logger.warning("Unexpected Gemini grounded response format: %s", err)
             return None
 
     def generate_image(
