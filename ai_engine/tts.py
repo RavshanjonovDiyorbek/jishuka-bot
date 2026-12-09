@@ -1,8 +1,9 @@
-"""TTS clients: Gemini 2.5 Flash TTS (Director's Notes + ffmpeg mic chain) & ElevenLabs v4 fallback."""
+"""TTS clients: Gemini 2.5 Flash TTS (Circuit Breaker, safe Director's Notes, fast DSP) & ElevenLabs."""
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import logging
 import re
 import shutil
@@ -40,6 +41,14 @@ _UZ_ABBREVIATIONS: dict[str, str] = {
     "kn": "keyin",
 }
 
+_GEMINI_PHONETIC_SWAPS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bqayerda\b", re.IGNORECASE), "qatta"),
+    (re.compile(r"\bnima qilyapsan\b", re.IGNORECASE), "nima qivossan"),
+    (re.compile(r"\bbo'lyapti\b", re.IGNORECASE), "bo'votti"),
+    (re.compile(r"\bbo'lopti\b", re.IGNORECASE), "bo'pti"),
+    (re.compile(r"\bolib kel\b", re.IGNORECASE), "obke"),
+]
+
 _LORE_PHONETICS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bOvergeared\b", re.IGNORECASE), "Overgird"),
     (re.compile(r"\bBow\s+Saint\b", re.IGNORECASE), "Bou Seynt"),
@@ -56,8 +65,8 @@ MOOD_VOICE_SETTINGS: dict[str, dict[str, float]] = {
     "annoyed": {"stability": 0.45, "similarity_boost": 0.78, "style": 0.25},
 }
 
-_MODEL_FALLBACK_CHAIN = ("eleven_v4", "eleven_v4_turbo", "eleven_v3", "eleven_multilingual_v2")
-_RETRY_BACKOFFS = (0.7, 1.5)
+_MODEL_FALLBACK_CHAIN = ("eleven_v4", "eleven_v4_turbo", "eleven_v3", "eleven_flash_v2_5", "eleven_multilingual_v2")
+_TAGS_UNSUPPORTED_MODELS = {"eleven_flash_v2_5", "eleven_multilingual_v2"}
 
 _MULTI_MAP: list[tuple[str, str]] = [
     ("Yo'", "Йў"),
@@ -125,21 +134,44 @@ GEMINI_VOICES: list[tuple[str, str]] = [
 ]
 
 MOOD_VOCAL_DIRECTIONS: dict[str, str] = {
-    "playful": "Playful, bubbly, slightly teasing, light giggling energy with natural pitch rises",
-    "flirty": "Intimate, warm, softly teasing, affectionate voice dropping softer and closer on tender words",
-    "warm": "Gentle, caring, reassuring, heartfelt and relaxed conversational warmth",
-    "confident": "Upbeat, self-assured, expressive and lively",
-    "battle": "Energetic, bold, determined and spirited",
-    "annoyed": "Slightly pouting, mock-grumpy yet still fond, with a playful sigh",
+    "playful": "playful, bubbly, light teasing warmth with lively pitch rises",
+    "flirty": "warm, close-mic conversational tone, soft dynamic contrast and gentle pauses",
+    "warm": "caring, relaxed, soft reassuring warmth",
+    "confident": "upbeat, assured, crisp and expressive",
+    "battle": "energetic, bold, spirited and focused",
+    "annoyed": "slightly pouting, playful mock-grumpy sighing tone",
 }
 
+# Warm, fast smartphone-mic DSP chain (preserves initial breath & whisper dynamics; no heavy dynaudnorm)
 _MIC_FILTER_CHAIN = (
-    "silenceremove=start_periods=1:start_duration=0.03:start_threshold=-45dB,"
-    "highpass=f=85,lowpass=f=13500,"
-    "equalizer=f=3000:width_type=o:width=1.4:g=1.5,"
-    "acompressor=threshold=-18dB:ratio=2.5:attack=15:release=120,"
-    "dynaudnorm=f=150:g=11"
+    "highpass=f=75,lowpass=f=14500,"
+    "equalizer=f=210:width_type=o:width=1.2:g=1.2,"
+    "equalizer=f=3400:width_type=o:width=1.5:g=1.0,"
+    "acompressor=threshold=-14dB:ratio=1.8:attack=25:release=260:makeup=1.5dB,"
+    "alimiter=limit=0.93"
 )
+
+
+def _resolve_ffmpeg_bin() -> str | None:
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg  # type: ignore[import-untyped]
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+_FFMPEG_BIN: str | None = _resolve_ffmpeg_bin()
+
+
+def make_voice_cache_key(provider: str, voice: str, mood: str, text: str) -> str:
+    """Build deterministic SHA-256 cache key for reusing Telegram voice file_ids."""
+    norm = _SPACE_RE.sub(" ", text.strip().lower())
+    raw = f"{provider}|{voice}|{mood}|{norm}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _apply_lore_phonetics(text: str) -> str:
@@ -200,15 +232,16 @@ def _clean_text_segment(segment: str) -> str:
     return _latin_to_cyrillic_uz(normalized)
 
 
-def _prepare_uzbek_for_tts(text: str) -> str:
-    """Prepare Uzbek text for ElevenLabs v4: preserve audio tags, convert speech to Uzbek Cyrillic."""
+def _prepare_uzbek_for_tts(text: str, strip_tags: bool = False) -> str:
+    """Prepare Uzbek text for ElevenLabs: optionally strip tags, convert speech to Uzbek Cyrillic."""
     parts = _AUDIO_TAG_TOKEN_RE.split(text)
     processed: list[str] = []
     for part in parts:
         if not part:
             continue
         if _AUDIO_TAG_TOKEN_RE.fullmatch(part):
-            processed.append(part.lower())
+            if not strip_tags:
+                processed.append(part.lower())
         else:
             cleaned = _clean_text_segment(part)
             if cleaned:
@@ -217,16 +250,8 @@ def _prepare_uzbek_for_tts(text: str) -> str:
 
 
 def _pcm_to_ogg_opus(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes | None:
-    """Encode 16-bit mono PCM bytes to Telegram-native VoIP OGG Opus with smartphone mic post-processing."""
-    ffmpeg_bin = shutil.which("ffmpeg")
-    if not ffmpeg_bin:
-        try:
-            import imageio_ffmpeg  # type: ignore[import-untyped]
-
-            ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
-        except Exception:
-            ffmpeg_bin = None
-
+    """Encode 16-bit mono PCM bytes to Telegram OGG Opus with fast warm smartphone-mic DSP."""
+    ffmpeg_bin = _FFMPEG_BIN or _resolve_ffmpeg_bin()
     if not ffmpeg_bin:
         logger.warning("ffmpeg binary not found; cannot encode OGG Opus")
         return None
@@ -252,15 +277,19 @@ def _pcm_to_ogg_opus(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes | None
                 "32k",
                 "-vbr",
                 "on",
+                "-compression_level",
+                "3",
                 "-application",
-                "voip",
+                "audio",
+                "-threads",
+                "1",
                 "-f",
                 "ogg",
                 "pipe:1",
             ],
             input=pcm_bytes,
             capture_output=True,
-            timeout=25,
+            timeout=15,
         )
         if proc.returncode == 0 and proc.stdout.startswith(b"OggS"):
             return proc.stdout
@@ -275,20 +304,22 @@ def _pcm_to_ogg_opus(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes | None
 
 
 class ElevenLabsTTS:
-    """Persistent HTTP/2 ElevenLabs REST API client outputting Telegram-native OGG Opus audio."""
+    """Persistent HTTP/2 ElevenLabs REST API client outputting Telegram OGG Opus audio."""
 
     def __init__(
         self,
         api_key: str,
         default_voice_id: str = "EXAVITQu4vr4xnSDxMaL",
         model_id: str = "eleven_v4",
-        timeout: float = 30.0,
     ) -> None:
         self.api_key = api_key.strip()
         self.default_voice_id = default_voice_id.strip() or "EXAVITQu4vr4xnSDxMaL"
         self.model_id = model_id.strip() or "eleven_v4"
-        self.timeout = timeout
-        self._client = httpx.Client(http2=True, timeout=timeout)
+        self._client = httpx.Client(
+            http2=True,
+            timeout=httpx.Timeout(connect=3.5, read=12.0, write=5.0, pool=3.5),
+            limits=httpx.Limits(keepalive_expiry=20.0),
+        )
 
     def close(self) -> None:
         """Close the persistent HTTP client."""
@@ -315,20 +346,20 @@ class ElevenLabsTTS:
             "Content-Type": "application/json",
             "Accept": "audio/ogg",
         }
-        for attempt in range(len(_RETRY_BACKOFFS) + 1):
+        for attempt in range(2):
             try:
                 resp = self._client.post(url, json=payload, headers=headers)
                 if resp.status_code == 200:
                     return resp.content, 200
                 logger.warning("ElevenLabs HTTP %s (%s): %s", resp.status_code, model_id, resp.text[:200])
-                if resp.status_code in (429, 500, 502, 503, 504) and attempt < len(_RETRY_BACKOFFS):
-                    time.sleep(_RETRY_BACKOFFS[attempt])
+                if resp.status_code in (500, 502, 503, 504) and attempt == 0:
+                    time.sleep(0.4)
                     continue
                 return None, resp.status_code
             except httpx.HTTPError as err:
                 logger.warning("ElevenLabs TTS failed (%s): %s", model_id, err)
-                if attempt < len(_RETRY_BACKOFFS):
-                    time.sleep(_RETRY_BACKOFFS[attempt])
+                if attempt == 0:
+                    time.sleep(0.4)
                     continue
                 return None, None
         return None, None
@@ -342,15 +373,16 @@ class ElevenLabsTTS:
         """Convert reply text to Telegram OGG Opus bytes tuned to Jishuka's current mood."""
         if not self.api_key:
             return None
-        speech_text = _prepare_uzbek_for_tts(text)
-        if not speech_text:
-            return None
 
         vid = (voice_id or self.default_voice_id).strip() or self.default_voice_id
         voice_settings = MOOD_VOICE_SETTINGS.get(mood, MOOD_VOICE_SETTINGS["playful"])
 
         models_to_try = [self.model_id] + [m for m in _MODEL_FALLBACK_CHAIN if m != self.model_id]
         for model in models_to_try:
+            strip_tags = model in _TAGS_UNSUPPORTED_MODELS
+            speech_text = _prepare_uzbek_for_tts(text, strip_tags=strip_tags)
+            if not speech_text:
+                return None
             audio, status = self._call_tts(speech_text, vid, model, voice_settings)
             if audio:
                 return audio
@@ -387,25 +419,36 @@ class ElevenLabsTTS:
 
 
 class GeminiTTS:
-    """Persistent HTTP/2 Google Gemini 2.5 Flash TTS using canonical 4-block Director's Notes."""
+    """Persistent HTTP/2 Google Gemini 2.5 Flash TTS with Circuit Breaker and safe Director's Notes."""
 
     def __init__(
         self,
         api_key: str,
         default_voice: str = "Leda",
-        timeout: float = 35.0,
     ) -> None:
         self.api_key = api_key.strip()
         self.default_voice = default_voice.strip() or "Leda"
-        self.timeout = timeout
-        self._client = httpx.Client(http2=True, timeout=timeout)
+        self._cooldown_until: float = 0.0
+        self._client = httpx.Client(
+            http2=True,
+            timeout=httpx.Timeout(connect=3.5, read=10.0, write=5.0, pool=3.5),
+            limits=httpx.Limits(keepalive_expiry=20.0),
+        )
 
     def close(self) -> None:
         """Close the persistent HTTP client."""
         self._client.close()
 
-    def _prepare_prompt(self, text: str, mood: str, is_owner: bool, target_name: str = "him") -> str:
-        """Build 4-block Director's Notes prompt while preserving inline audio tags in TRANSCRIPT."""
+    def _prepare_prompt(
+        self,
+        text: str,
+        mood: str,
+        is_owner: bool,
+        target_name: str = "friend",
+        energy_note: str = "",
+        tension: float = 0.0,
+    ) -> str:
+        """Build compact, safety-safe 4-block Director's Notes preserving inline tags in TRANSCRIPT."""
         parts = _AUDIO_TAG_TOKEN_RE.split(text)
         cleaned_parts: list[str] = []
         for part in parts:
@@ -420,27 +463,35 @@ class GeminiTTS:
                 seg = _EMOJI_RE.sub(" ", seg)
                 seg = _APOSTROPHE_RE.sub("'", seg)
                 seg = _ELONGATED_RE.sub(r"\1\1", seg)
+                for pat, sw in _GEMINI_PHONETIC_SWAPS:
+                    seg = pat.sub(sw, seg)
                 seg = _apply_lore_phonetics(seg)
+                seg = seg.replace("o'", "oʻ").replace("O'", "Oʻ").replace("g'", "gʻ").replace("G'", "Gʻ")
                 seg = _SPACE_RE.sub(" ", seg).strip()
                 if seg:
                     cleaned_parts.append(seg)
 
         transcript = _SPACE_RE.sub(" ", " ".join(cleaned_parts)).strip()
+        if len(transcript) > 240:
+            transcript = transcript[:240].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
+
         mood_dir = MOOD_VOCAL_DIRECTIONS.get(mood, MOOD_VOCAL_DIRECTIONS["playful"])
-        target_person = f"her beloved boyfriend {target_name}" if is_owner else f"her friend {target_name}"
+        extra_dyn = []
+        if tension >= 0.35:
+            extra_dyn.append("slight playful pouting edge")
+        if energy_note:
+            extra_dyn.append(energy_note)
+        dyn_suffix = f" ({'; '.join(extra_dyn)})" if extra_dyn else ""
 
         return (
-            "Synthesize speech for the performance below. Metadata sections are direction ONLY — "
-            "do NOT read them aloud. Speak ONLY the Uzbek lines under #### TRANSCRIPT.\n\n"
+            "Direction metadata only — speak ONLY #### TRANSCRIPT aloud.\n\n"
             "# AUDIO PROFILE\n"
-            "Jishuka: A 21-year-old affectionate, witty young Uzbek woman from Tashkent. "
-            "Natural, warm, slightly breathy female timbre — never an announcer or AI assistant.\n\n"
+            "Jishuka, 21yo Tashkent Uzbek woman. Natural warm voice, never robotic.\n\n"
             "## THE SCENE\n"
-            f"Quiet room in the evening, holding her smartphone close to her lips, recording a spontaneous personal Telegram voice note to {target_person}.\n\n"
+            f"Recording a quick personal Telegram voice note for {target_name}.\n\n"
             "### DIRECTOR'S NOTES\n"
-            "- Accent & Phonetics: Native colloquial Tashkent Uzbek. Deep uvular 'q' and 'gʻ', soft rounded 'oʻ', natural Uzbek vowel flow, warm rising pitch at the end of questions.\n"
-            f"- Delivery & Dynamics: {mood_dir}. Begin naturally with a slight micro-breath as if pressing the Telegram mic button. "
-            "Speak faster on playful/teasing phrases, and slow down while dropping volume closer to an intimate near-whisper on tender words.\n\n"
+            "- Colloquial Tashkent Uzbek phonetics (deep q, gʻ, soft oʻ).\n"
+            f"- {mood_dir}{dyn_suffix}; natural pauses, pitch rises, subtle breath.\n\n"
             "#### TRANSCRIPT\n"
             f"{transcript}"
         )
@@ -451,11 +502,17 @@ class GeminiTTS:
         voice_name: str | None = None,
         mood: str = "playful",
         is_owner: bool = False,
-        target_name: str = "him",
+        target_name: str = "friend",
+        energy_note: str = "",
+        tension: float = 0.0,
     ) -> bytes | None:
         """Synthesize expressive Uzbek speech via Gemini 2.5 Flash TTS as OGG Opus bytes."""
         if not self.api_key:
             return None
+        if time.monotonic() < self._cooldown_until:
+            logger.info("GeminiTTS in cooldown; skipping directly to fallback")
+            return None
+
         stripped = _AUDIO_TAG_TOKEN_RE.sub("", text)
         stripped = _EMOJI_RE.sub("", stripped)
         stripped = _MARKDOWN_RE.sub("", stripped).strip()
@@ -463,7 +520,9 @@ class GeminiTTS:
             return None
 
         vname = (voice_name or self.default_voice).strip() or self.default_voice
-        prompt = self._prepare_prompt(text, mood, is_owner, target_name=target_name)
+        prompt = self._prepare_prompt(
+            text, mood, is_owner, target_name=target_name, energy_note=energy_note, tension=tension
+        )
         url = (
             "https://generativelanguage.googleapis.com/v1beta/models/"
             f"gemini-2.5-flash-preview-tts:generateContent?key={self.api_key}"
@@ -481,35 +540,43 @@ class GeminiTTS:
         }
 
         data: dict[str, Any] | None = None
-        for attempt in range(len(_RETRY_BACKOFFS) + 1):
+        for attempt in range(2):
             try:
                 resp = self._client.post(url, json=payload)
                 if resp.status_code == 200:
                     data = resp.json()
                     break
-                logger.warning("GeminiTTS HTTP %s: %s", resp.status_code, resp.text[:250])
-                if resp.status_code in (429, 500, 502, 503, 504) and attempt < len(_RETRY_BACKOFFS):
-                    time.sleep(_RETRY_BACKOFFS[attempt])
+                logger.warning("GeminiTTS HTTP %s: %s", resp.status_code, resp.text[:200])
+                if resp.status_code == 429:
+                    self._cooldown_until = time.monotonic() + 300.0
+                    return None
+                if resp.status_code in (500, 502, 503, 504) and attempt == 0:
+                    time.sleep(0.4)
                     continue
+                return None
+            except httpx.TimeoutException as err:
+                logger.warning("GeminiTTS timed out (%s); cooling down 300s", err)
+                self._cooldown_until = time.monotonic() + 300.0
                 return None
             except (httpx.HTTPError, ValueError) as err:
                 logger.warning("GeminiTTS failed: %s", err)
-                if attempt < len(_RETRY_BACKOFFS):
-                    time.sleep(_RETRY_BACKOFFS[attempt])
-                    continue
                 return None
 
         if data is None:
             return None
 
         try:
-            parts = data["candidates"][0]["content"]["parts"]
+            candidates = data.get("candidates") or []
+            if not candidates:
+                return None
+            parts = candidates[0].get("content", {}).get("parts", [])
             for part in parts:
                 inline = part.get("inlineData") or part.get("inline_data")
                 if inline and inline.get("data"):
                     pcm = base64.b64decode(inline["data"])
                     if pcm:
                         return _pcm_to_ogg_opus(pcm, sample_rate=24000)
+            logger.warning("GeminiTTS returned no audio part (finishReason=%s)", candidates[0].get("finishReason"))
             return None
         except (KeyError, IndexError, TypeError, ValueError) as err:
             logger.warning("Unexpected GeminiTTS payload: %s", err)

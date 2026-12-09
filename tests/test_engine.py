@@ -7,10 +7,13 @@ import shutil
 import tempfile
 import unittest
 
+from datetime import datetime, timezone
+
 from ai_engine import JishukaEngine
+from ai_engine.emotion import circadian_energy, update_emotional_state
 from ai_engine.gemini_client import build_system_prompt, parse_dual_reply, parse_mood_tag, strip_audio_tags
 from ai_engine.nlp import extract_facts
-from ai_engine.tts import GeminiTTS, _pcm_to_ogg_opus, _prepare_uzbek_for_tts
+from ai_engine.tts import GeminiTTS, _pcm_to_ogg_opus, _prepare_uzbek_for_tts, make_voice_cache_key
 
 
 class JishukaEngineTests(unittest.TestCase):
@@ -325,6 +328,74 @@ class JishukaEngineTests(unittest.TestCase):
         assert encoded is not None
         self.assertTrue(encoded.startswith(b"OggS"))
         self.assertGreater(len(encoded), 100)
+
+    def test_emotional_inertia_and_circadian(self) -> None:
+        v1, t1, note1 = update_emotional_state(0.3, 0.0, "negative", "insult")
+        self.assertGreater(t1, 0.1)
+        self.assertLess(v1, 0.3)
+        # Single positive reply does not completely wipe tension due to 0.72 inertia
+        v2, t2, _ = update_emotional_state(v1, 0.7, "positive", "compliment")
+        self.assertGreater(t2, 0.3)
+        self.assertTrue(len(note1) > 5)
+
+        night_utc = datetime(2026, 12, 9, 20, 0, tzinfo=timezone.utc)  # 01:00 Tashkent
+        day_utc = datetime(2026, 12, 9, 9, 0, tzinfo=timezone.utc)  # 14:00 Tashkent
+        e_night, _ = circadian_energy("Asia/Tashkent", night_utc)
+        e_day, _ = circadian_energy("Asia/Tashkent", day_utc)
+        self.assertLess(e_night, e_day)
+
+    def test_voice_cache_shared_lore_and_stickers(self) -> None:
+        vhash = make_voice_cache_key("gemini", "Leda", "playful", "Salom")
+        self.assertIsNone(self.engine.get_cached_voice(vhash))
+        self.engine.set_cached_voice(vhash, "AwACAgIAAxkBAAI")
+        self.assertEqual(self.engine.get_cached_voice(vhash), "AwACAgIAAxkBAAI")
+
+        self.engine.memory.add_shared_lore(60, "mushuk,kofe", "Bir safar kofeni mushuk to'kib yuborgandi")
+        lore = self.engine.memory.get_relevant_lore(60, "Bugun yana kofe ichdim")
+        self.assertEqual(len(lore), 1)
+        self.engine.memory.touch_shared_lore(lore[0]["id"])
+        # Cooldown prevents immediate repeat
+        self.assertEqual(len(self.engine.memory.get_relevant_lore(60, "kofe")), 0)
+
+        self.engine.add_sticker("love", "CAACAgIAAxkBAAI_sticker", 8822727448)
+        self.assertEqual(self.engine.get_random_sticker("love"), "CAACAgIAAxkBAAI_sticker")
+        self.assertEqual(self.engine.list_sticker_tags().get("love"), 1)
+
+    def test_dual_reply_bubbles_and_sticker(self) -> None:
+        parsed = parse_dual_reply(
+            "[mood:playful] [react:😂] [sticker:laugh] Voooy qo'ysang-chi! || Keyin nima bo'ldi?\n"
+            "<voice>Voy... [giggles] keyin nima bo'ldi-ey?</voice>"
+        )
+        self.assertEqual(parsed["sticker_tag"], "laugh")
+        self.assertEqual(parsed["bubbles"], ["Voooy qo'ysang-chi!", "Keyin nima bo'ldi?"])
+        self.assertEqual(parsed["reaction"], "😂")
+
+    def test_gemini_tts_circuit_breaker_on_429(self) -> None:
+        class FakeResp:
+            status_code = 429
+            text = "RESOURCE_EXHAUSTED"
+
+        calls = {"n": 0}
+
+        class FakeClient:
+            def post(self, url: str, json: dict) -> FakeResp:
+                calls["n"] += 1
+                return FakeResp()
+
+            def close(self) -> None:
+                pass
+
+        gtts = GeminiTTS("fake-key", "Leda")
+        try:
+            gtts._client.close()
+            gtts._client = FakeClient()  # type: ignore[assignment]
+            self.assertIsNone(gtts.synthesize("Salom"))
+            self.assertEqual(calls["n"], 1)  # zero retries on 429
+            # Second call is short-circuited during cooldown without hitting network
+            self.assertIsNone(gtts.synthesize("Salom yana"))
+            self.assertEqual(calls["n"], 1)
+        finally:
+            gtts.close()
 
 
 if __name__ == "__main__":

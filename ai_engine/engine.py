@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import logging
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from ai_engine.emotion import circadian_energy, update_emotional_state
 from ai_engine.gemini_client import GeminiClient, build_system_prompt, parse_dual_reply
 from ai_engine.knowledge import (
     CONTEXT_HANDLERS,
@@ -34,9 +35,17 @@ class ReplyResult:
     mood: str
     send_voice: bool
     reaction: str | None = None
+    sticker_tag: str | None = None
+    bubbles: list[str] = field(default_factory=list)
+    energy_note: str = ""
+    tension: float = 0.0
     is_owner: bool = False
     user_name: str = "Do'stim"
     message_count: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.bubbles and self.text:
+            self.bubbles = [self.text]
 
 
 def _utc_now() -> str:
@@ -53,11 +62,13 @@ class JishukaEngine:
         gemini_model: str = "gemini-3.5-flash-lite",
         database_url: str = "",
         owner_ids: set[int] | None = None,
+        timezone: str = "Asia/Tashkent",
     ) -> None:
         self.memory = MemoryStore(db_path, database_url=database_url)
         self.index = TfidfIndex()
         self._learned_map: dict[str, str] = {}
         self.owner_ids: set[int] = set(owner_ids) if owner_ids else set()
+        self.timezone = timezone
         self.gemini: GeminiClient | None = (
             GeminiClient(gemini_api_key, gemini_model) if gemini_api_key.strip() else None
         )
@@ -287,6 +298,19 @@ class JishukaEngine:
         # 3. Hybrid Gemini AI mode
         if self.gemini is not None:
             new_affinity, new_mood = self._update_emotion_and_affinity(user, sentiment, None)
+            old_valence = float(user.get("valence") if user.get("valence") is not None else 0.3)
+            old_tension = float(user.get("tension") if user.get("tension") is not None else 0.0)
+            new_valence, new_tension, emotion_note = update_emotional_state(
+                old_valence, old_tension, sentiment, None
+            )
+            _, energy_note = circadian_energy(self.timezone)
+
+            lore_rows = self.memory.get_relevant_lore(user_id, text, limit=2)
+            shared_lore = [str(r["lore_text"]) for r in lore_rows]
+            for r in lore_rows:
+                self.memory.touch_shared_lore(int(r["id"]))
+            sticker_tags = list(self.memory.list_sticker_tags().keys())
+
             mood_label = str(MOODS.get(new_mood, MOODS["playful"])["label"])
             episodic_list = [str(row["event_text"]) for row in episodic_rows]
             summary = str(user.get("summary") or "")
@@ -300,6 +324,10 @@ class JishukaEngine:
                 is_group=is_group,
                 summary=summary,
                 episodic_memories=episodic_list,
+                emotion_note=emotion_note,
+                energy_note=energy_note,
+                shared_lore=shared_lore,
+                sticker_tags=sticker_tags,
             )
             gemini_reply = self.gemini.generate_reply(system_prompt, history, text)
             if gemini_reply:
@@ -309,11 +337,15 @@ class JishukaEngine:
                 visible_text = str(parsed["text"])
                 voice_script = str(parsed["voice_script"])
                 reaction = parsed["reaction"]
+                sticker_tag = parsed["sticker_tag"]
+                bubbles = list(parsed["bubbles"])
 
                 self.memory.update_user(
                     user_id,
                     affinity=new_affinity,
                     mood=final_mood,
+                    valence=new_valence,
+                    tension=new_tension,
                     pending_context=None,
                     message_count=next_count,
                     last_user_msg_at=now_iso,
@@ -327,6 +359,10 @@ class JishukaEngine:
                     mood=final_mood,
                     send_voice=self.should_send_voice(visible_text, final_mood, False, voice_mode, is_group),
                     reaction=reaction,
+                    sticker_tag=sticker_tag,
+                    bubbles=bubbles,
+                    energy_note=energy_note,
+                    tension=new_tension,
                     is_owner=is_owner,
                     user_name=display_name,
                     message_count=next_count,
@@ -507,6 +543,11 @@ class JishukaEngine:
             )
 
         mood_label = str(MOODS.get(new_mood, MOODS["playful"])["label"])
+        old_valence = float(user.get("valence") if user.get("valence") is not None else 0.3)
+        old_tension = float(user.get("tension") if user.get("tension") is not None else 0.0)
+        new_valence, new_tension, emotion_note = update_emotional_state(old_valence, old_tension, "positive", None)
+        _, energy_note = circadian_energy(self.timezone)
+        sticker_tags = list(self.memory.list_sticker_tags().keys())
         episodic_list = [str(row["event_text"]) for row in episodic_rows]
         summary = str(user.get("summary") or "")
         system_prompt = build_system_prompt(
@@ -519,6 +560,9 @@ class JishukaEngine:
             is_group=is_group,
             summary=summary,
             episodic_memories=episodic_list,
+            emotion_note=emotion_note,
+            energy_note=energy_note,
+            sticker_tags=sticker_tags,
         )
 
         raw_reply = self.gemini.generate_reply(
@@ -531,6 +575,8 @@ class JishukaEngine:
 
         final_mood = new_mood
         reaction: str | None = None
+        sticker_tag: str | None = None
+        bubbles: list[str] = []
         media_note: str | None = None
         if raw_reply:
             parsed = parse_dual_reply(raw_reply)
@@ -539,6 +585,8 @@ class JishukaEngine:
             visible_text = str(parsed["text"])
             voice_script = str(parsed["voice_script"])
             reaction = parsed["reaction"]
+            sticker_tag = parsed["sticker_tag"]
+            bubbles = list(parsed["bubbles"])
             media_note = parsed["media_note"]
         else:
             visible_text = (
@@ -547,6 +595,7 @@ class JishukaEngine:
                 else "Voy, rasmni ochishda nimadir xato bo'ldi shekilli, yana bir tashlab ko'r-chi!"
             )
             voice_script = visible_text
+            bubbles = [visible_text]
 
         note_suffix = f" — {media_note}" if media_note else ""
         user_log = f"{media_tag} {caption}{note_suffix}".strip()
@@ -554,6 +603,8 @@ class JishukaEngine:
             user_id,
             affinity=new_affinity,
             mood=final_mood,
+            valence=new_valence,
+            tension=new_tension,
             pending_context=None,
             message_count=next_count,
             last_user_msg_at=now_iso,
@@ -567,6 +618,10 @@ class JishukaEngine:
             mood=final_mood,
             send_voice=self.should_send_voice(visible_text, final_mood, is_audio, voice_mode, is_group),
             reaction=reaction,
+            sticker_tag=sticker_tag,
+            bubbles=bubbles,
+            energy_note=energy_note,
+            tension=new_tension,
             is_owner=is_owner,
             user_name=display_name,
             message_count=next_count,
@@ -618,6 +673,15 @@ class JishukaEngine:
                         follow_iso = str(follow_up).strip() if follow_up and str(follow_up).lower() != "null" else None
                         if ev_text:
                             self.memory.add_episodic_memory(user_id, ev_text, follow_up_at=follow_iso)
+
+            inside_jokes = delta.get("inside_jokes")
+            if isinstance(inside_jokes, list):
+                for item in inside_jokes:
+                    if isinstance(item, dict):
+                        trig = str(item.get("trigger", "")).strip()[:120]
+                        lore = str(item.get("lore", "")).strip()[:200]
+                        if trig and lore:
+                            self.memory.add_shared_lore(user_id, trig, lore)
 
             new_summary = str(delta.get("summary") or "").strip()
             if new_summary:
@@ -782,6 +846,26 @@ class JishukaEngine:
     def set_setting(self, key: str, value: str) -> None:
         """Persist a bot setting."""
         self.memory.set_setting(key, value)
+
+    def get_cached_voice(self, voice_hash: str) -> str | None:
+        """Look up cached Telegram voice.file_id."""
+        return self.memory.get_cached_voice(voice_hash)
+
+    def set_cached_voice(self, voice_hash: str, file_id: str) -> None:
+        """Store Telegram voice.file_id for instant reuse."""
+        self.memory.set_cached_voice(voice_hash, file_id)
+
+    def add_sticker(self, tag: str, file_id: str, added_by: int) -> None:
+        """Save a Telegram sticker under a tag."""
+        self.memory.add_sticker(tag, file_id, added_by)
+
+    def get_random_sticker(self, tag: str) -> str | None:
+        """Pick a saved sticker file_id by tag."""
+        return self.memory.get_random_sticker(tag)
+
+    def list_sticker_tags(self) -> dict[str, int]:
+        """Return sticker counts per tag."""
+        return self.memory.list_sticker_tags()
 
     def reset(self, user_id: int) -> None:
         """Reset all stored memory and affinity for a user."""

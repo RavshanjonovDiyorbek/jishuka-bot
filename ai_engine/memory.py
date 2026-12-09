@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import random
 import sqlite3
 import ssl
 import threading
@@ -154,6 +155,8 @@ class MemoryStore:
                     custom_name TEXT,
                     affinity INTEGER DEFAULT 10,
                     mood TEXT DEFAULT 'playful',
+                    valence DOUBLE PRECISION DEFAULT 0.3,
+                    tension DOUBLE PRECISION DEFAULT 0.0,
                     pending_context TEXT,
                     message_count INTEGER DEFAULT 0,
                     summary TEXT,
@@ -222,11 +225,39 @@ class MemoryStore:
                     created_at TEXT NOT NULL
                 )
                 """,
+                """
+                CREATE TABLE IF NOT EXISTS voice_cache (
+                    hash TEXT PRIMARY KEY,
+                    file_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS shared_lore (
+                    id SERIAL PRIMARY KEY,
+                    user_id BIGINT NOT NULL,
+                    trigger_keywords TEXT NOT NULL,
+                    lore_text TEXT NOT NULL,
+                    last_used_at TEXT,
+                    use_count INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS stickers (
+                    tag TEXT NOT NULL,
+                    file_id TEXT PRIMARY KEY,
+                    added_by BIGINT,
+                    created_at TEXT NOT NULL
+                )
+                """,
                 # Safe migrations for pre-existing tables
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS summary TEXT",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_user_msg_at TEXT",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_proactive_at TEXT",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS proactive_streak INTEGER DEFAULT 0",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS valence DOUBLE PRECISION DEFAULT 0.3",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS tension DOUBLE PRECISION DEFAULT 0.0",
                 "ALTER TABLE messages ADD COLUMN IF NOT EXISTS chat_id BIGINT DEFAULT 0",
                 "CREATE INDEX IF NOT EXISTS idx_messages_user_chat_id ON messages (user_id, chat_id, id DESC)",
             ]
@@ -243,6 +274,8 @@ class MemoryStore:
                             custom_name TEXT,
                             affinity INTEGER DEFAULT 10,
                             mood TEXT DEFAULT 'playful',
+                            valence REAL DEFAULT 0.3,
+                            tension REAL DEFAULT 0.0,
                             pending_context TEXT,
                             message_count INTEGER DEFAULT 0,
                             summary TEXT,
@@ -303,6 +336,29 @@ class MemoryStore:
                             done INTEGER DEFAULT 0,
                             created_at TEXT NOT NULL
                         );
+
+                        CREATE TABLE IF NOT EXISTS voice_cache (
+                            hash TEXT PRIMARY KEY,
+                            file_id TEXT NOT NULL,
+                            created_at TEXT NOT NULL
+                        );
+
+                        CREATE TABLE IF NOT EXISTS shared_lore (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            user_id INTEGER NOT NULL,
+                            trigger_keywords TEXT NOT NULL,
+                            lore_text TEXT NOT NULL,
+                            last_used_at TEXT,
+                            use_count INTEGER DEFAULT 0,
+                            created_at TEXT NOT NULL
+                        );
+
+                        CREATE TABLE IF NOT EXISTS stickers (
+                            tag TEXT NOT NULL,
+                            file_id TEXT PRIMARY KEY,
+                            added_by INTEGER,
+                            created_at TEXT NOT NULL
+                        );
                         """
                     )
 
@@ -312,6 +368,8 @@ class MemoryStore:
                     ("last_user_msg_at", "TEXT"),
                     ("last_proactive_at", "TEXT"),
                     ("proactive_streak", "INTEGER DEFAULT 0"),
+                    ("valence", "REAL DEFAULT 0.3"),
+                    ("tension", "REAL DEFAULT 0.0"),
                 ):
                     if col_name not in user_cols:
                         self._exec(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
@@ -360,6 +418,8 @@ class MemoryStore:
             "custom_name",
             "affinity",
             "mood",
+            "valence",
+            "tension",
             "pending_context",
             "message_count",
             "summary",
@@ -619,16 +679,103 @@ class MemoryStore:
                 self._settings_cache = {}
             self._settings_cache[key] = value
 
+    def get_cached_voice(self, voice_hash: str) -> str | None:
+        """Look up a previously sent Telegram voice.file_id by synthesis hash."""
+        row = self._fetchone("SELECT file_id FROM voice_cache WHERE hash = ?", (voice_hash,))
+        return str(row["file_id"]) if row else None
+
+    def set_cached_voice(self, voice_hash: str, file_id: str) -> None:
+        """Store a Telegram voice.file_id for instant zero-CPU reuse."""
+        self._exec(
+            """
+            INSERT INTO voice_cache (hash, file_id, created_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT (hash) DO UPDATE SET file_id = excluded.file_id
+            """,
+            (voice_hash, file_id, _utc_now()),
+        )
+
+    def add_shared_lore(self, user_id: int, trigger_keywords: str, lore_text: str) -> None:
+        """Persist an inside joke / shared lore item if not already stored."""
+        cleaned_lore = lore_text.strip()
+        cleaned_triggers = trigger_keywords.strip().lower()
+        if not cleaned_lore or not cleaned_triggers:
+            return
+        existing = self._fetchone(
+            "SELECT id FROM shared_lore WHERE user_id = ? AND lore_text = ?",
+            (user_id, cleaned_lore),
+        )
+        if existing is not None:
+            return
+        self._exec(
+            "INSERT INTO shared_lore (user_id, trigger_keywords, lore_text, use_count, created_at) VALUES (?, ?, ?, 0, ?)",
+            (user_id, cleaned_triggers, cleaned_lore, _utc_now()),
+        )
+
+    def get_relevant_lore(self, user_id: int, text: str, limit: int = 2) -> list[dict[str, Any]]:
+        """Return matching inside jokes for the user's message, respecting cooldown."""
+        rows = self._fetchall(
+            "SELECT id, trigger_keywords, lore_text, last_used_at, use_count FROM shared_lore WHERE user_id = ? ORDER BY id DESC LIMIT 30",
+            (user_id,),
+        )
+        lowered = text.lower()
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=4)).isoformat(timespec="seconds")
+        matches: list[dict[str, Any]] = []
+        for row in rows:
+            last_used = row.get("last_used_at")
+            if last_used and str(last_used) > cutoff:
+                continue
+            keywords = [kw.strip() for kw in str(row["trigger_keywords"]).split(",") if kw.strip()]
+            if any(kw in lowered for kw in keywords):
+                matches.append(row)
+                if len(matches) >= limit:
+                    break
+        return matches
+
+    def touch_shared_lore(self, lore_id: int) -> None:
+        """Mark a shared lore item as recently referenced."""
+        self._exec(
+            "UPDATE shared_lore SET last_used_at = ?, use_count = COALESCE(use_count, 0) + 1 WHERE id = ?",
+            (_utc_now(), lore_id),
+        )
+
+    def add_sticker(self, tag: str, file_id: str, added_by: int) -> None:
+        """Save a sticker file_id under a mood/expression tag."""
+        clean_tag = tag.strip().lower()
+        if not clean_tag or not file_id:
+            return
+        self._exec(
+            """
+            INSERT INTO stickers (tag, file_id, added_by, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT (file_id) DO UPDATE SET tag = excluded.tag
+            """,
+            (clean_tag, file_id, added_by, _utc_now()),
+        )
+
+    def get_random_sticker(self, tag: str) -> str | None:
+        """Pick a random sticker file_id matching tag."""
+        rows = self._fetchall("SELECT file_id FROM stickers WHERE tag = ?", (tag.strip().lower(),))
+        if not rows:
+            return None
+        return str(random.choice(rows)["file_id"])
+
+    def list_sticker_tags(self) -> dict[str, int]:
+        """Return counts of saved stickers per tag."""
+        rows = self._fetchall("SELECT tag, COUNT(*) AS cnt FROM stickers GROUP BY tag ORDER BY tag ASC")
+        return {str(r["tag"]): int(r["cnt"]) for r in rows}
+
     def reset_user(self, user_id: int) -> None:
-        """Clear a user's facts, episodic memories, message history, and reset profile metrics."""
+        """Clear a user's facts, episodic memories, shared lore, message history, and reset profile metrics."""
         self._exec("DELETE FROM facts WHERE user_id = ?", (user_id,))
         self._exec("DELETE FROM episodic_memories WHERE user_id = ?", (user_id,))
+        self._exec("DELETE FROM shared_lore WHERE user_id = ?", (user_id,))
         self._exec("DELETE FROM messages WHERE user_id = ?", (user_id,))
         self._exec(
             """
             UPDATE users
-            SET custom_name = NULL, affinity = 10, mood = 'playful', pending_context = NULL,
-                message_count = 0, summary = NULL, proactive_streak = 0, updated_at = ?
+            SET custom_name = NULL, affinity = 10, mood = 'playful', valence = 0.3, tension = 0.0,
+                pending_context = NULL, message_count = 0, summary = NULL, proactive_streak = 0, updated_at = ?
             WHERE user_id = ?
             """,
             (_utc_now(), user_id),

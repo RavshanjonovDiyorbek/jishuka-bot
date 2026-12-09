@@ -27,7 +27,7 @@ from ai_engine import JishukaEngine
 from ai_engine.engine import ReplyResult
 from ai_engine.knowledge import MOODS
 from ai_engine.proactive import ProactiveEngine
-from ai_engine.tts import GEMINI_VOICES, ElevenLabsTTS, GeminiTTS
+from ai_engine.tts import GEMINI_VOICES, ElevenLabsTTS, GeminiTTS, make_voice_cache_key
 from config import load_config
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -159,6 +159,7 @@ async def main() -> None:
         gemini_model=cfg.gemini_model,
         database_url=cfg.database_url,
         owner_ids=cfg.admin_ids,
+        timezone=cfg.timezone,
     )
     gemini_tts = GeminiTTS(cfg.gemini_api_key, cfg.gemini_tts_voice) if cfg.gemini_api_key else None
     eleven_tts = (
@@ -182,6 +183,16 @@ async def main() -> None:
     debounce_buffers: dict[tuple[int, int], list[Message]] = {}
     debounce_tasks: dict[tuple[int, int], asyncio.Task[Any]] = {}
 
+    async def _send_text_bubbles(message: Message, result: ReplyResult, is_group: bool) -> None:
+        bubbles = result.bubbles or [result.text]
+        first = bubbles[0]
+        await message.reply(first) if is_group else await message.answer(first)
+        if len(bubbles) > 1:
+            with suppress(Exception):
+                await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
+            await asyncio.sleep(0.9)
+            await message.answer(bubbles[1])
+
     async def _send_jishuka_reply(message: Message, result: ReplyResult, is_group: bool) -> None:
         if result.reaction:
             with suppress(Exception):
@@ -191,72 +202,107 @@ async def main() -> None:
                     reaction=[ReactionTypeEmoji(emoji=result.reaction)],
                 )
 
-        if result.message_count > 0 and result.message_count % 6 == 0:
-            asyncio.create_task(
-                asyncio.to_thread(engine.refresh_memory_background, message.from_user.id if message.from_user else 0, message.chat.id)
-            )
-
+        sent_voice_ok = False
         voice_on = _is_voice_enabled(engine, has_tts)
         if voice_on and result.send_voice:
-            stop_action = asyncio.Event()
-            action_task = asyncio.create_task(
-                _keep_chat_action(bot, message.chat.id, ChatAction.RECORD_VOICE, stop_action)
-            )
-            audio_bytes: bytes | None = None
-            try:
-                provider = engine.get_setting("tts_provider", cfg.tts_provider)
-                g_voice = engine.get_setting("gemini_voice", "") or cfg.gemini_tts_voice
-                e_voice = engine.get_setting("voice_id", "") or cfg.elevenlabs_voice_id
+            provider = engine.get_setting("tts_provider", cfg.tts_provider)
+            g_voice = engine.get_setting("gemini_voice", "") or cfg.gemini_tts_voice
+            e_voice = engine.get_setting("voice_id", "") or cfg.elevenlabs_voice_id
+            active_voice = e_voice if provider == "elevenlabs" else g_voice
+            cache_key = make_voice_cache_key(provider, active_voice, result.mood, result.voice_script)
 
-                if provider == "elevenlabs":
-                    if eleven_tts is not None:
-                        audio_bytes = await asyncio.to_thread(
-                            eleven_tts.synthesize, result.voice_script, e_voice, result.mood
+            cached_fid = await asyncio.to_thread(engine.get_cached_voice, cache_key)
+            if cached_fid:
+                try:
+                    if is_group:
+                        await message.reply_voice(cached_fid)
+                    else:
+                        await message.answer_voice(cached_fid)
+                    sent_voice_ok = True
+                except Exception as err:
+                    logger.warning("Cached voice send failed (%s); regenerating", err)
+
+            if not sent_voice_ok:
+                stop_action = asyncio.Event()
+                action_task = asyncio.create_task(
+                    _keep_chat_action(bot, message.chat.id, ChatAction.RECORD_VOICE, stop_action)
+                )
+                audio_bytes: bytes | None = None
+                try:
+                    if provider == "elevenlabs":
+                        if eleven_tts is not None:
+                            audio_bytes = await asyncio.to_thread(
+                                eleven_tts.synthesize, result.voice_script, e_voice, result.mood
+                            )
+                        if audio_bytes is None and gemini_tts is not None:
+                            audio_bytes = await asyncio.to_thread(
+                                gemini_tts.synthesize,
+                                result.voice_script,
+                                g_voice,
+                                result.mood,
+                                result.is_owner,
+                                result.user_name,
+                                result.energy_note,
+                                result.tension,
+                            )
+                    else:
+                        if gemini_tts is not None:
+                            audio_bytes = await asyncio.to_thread(
+                                gemini_tts.synthesize,
+                                result.voice_script,
+                                g_voice,
+                                result.mood,
+                                result.is_owner,
+                                result.user_name,
+                                result.energy_note,
+                                result.tension,
+                            )
+                        if audio_bytes is None and eleven_tts is not None:
+                            audio_bytes = await asyncio.to_thread(
+                                eleven_tts.synthesize, result.voice_script, e_voice, result.mood
+                            )
+                finally:
+                    stop_action.set()
+                    with suppress(Exception):
+                        await action_task
+
+                if audio_bytes:
+                    voice_file = BufferedInputFile(audio_bytes, filename="jishuka.ogg")
+                    try:
+                        sent_msg = (
+                            await message.reply_voice(voice_file)
+                            if is_group
+                            else await message.answer_voice(voice_file)
                         )
-                    if audio_bytes is None and gemini_tts is not None:
-                        audio_bytes = await asyncio.to_thread(
-                            gemini_tts.synthesize,
-                            result.voice_script,
-                            g_voice,
-                            result.mood,
-                            result.is_owner,
-                            result.user_name,
-                        )
-                else:
-                    if gemini_tts is not None:
-                        audio_bytes = await asyncio.to_thread(
-                            gemini_tts.synthesize,
-                            result.voice_script,
-                            g_voice,
-                            result.mood,
-                            result.is_owner,
-                            result.user_name,
-                        )
-                    if audio_bytes is None and eleven_tts is not None:
-                        audio_bytes = await asyncio.to_thread(
-                            eleven_tts.synthesize, result.voice_script, e_voice, result.mood
-                        )
-            finally:
-                stop_action.set()
+                        sent_voice_ok = True
+                        if sent_msg.voice and sent_msg.voice.file_id:
+                            asyncio.create_task(
+                                asyncio.to_thread(engine.set_cached_voice, cache_key, sent_msg.voice.file_id)
+                            )
+                    except Exception as err:
+                        logger.warning("answer_voice failed (%s); falling back to text", err)
+
+        if not sent_voice_ok:
+            await _send_text_bubbles(message, result, is_group)
+
+        if result.sticker_tag:
+            sticker_fid = await asyncio.to_thread(engine.get_random_sticker, result.sticker_tag)
+            if sticker_fid:
                 with suppress(Exception):
-                    await action_task
+                    await message.answer_sticker(sticker_fid)
 
-            if audio_bytes:
-                # Caption-free voice note for natural human Telegram feel
-                voice_file = BufferedInputFile(audio_bytes, filename="jishuka.ogg")
-                if is_group:
-                    await message.reply_voice(voice_file)
-                else:
-                    await message.answer_voice(voice_file)
-                return
+        # Run deep memory extraction strictly AFTER reply delivery so TTS never competes for CPU/API
+        if result.message_count > 0 and result.message_count % 6 == 0 and message.from_user:
+            asyncio.create_task(
+                asyncio.to_thread(engine.refresh_memory_background, message.from_user.id, message.chat.id)
+            )
 
-        await message.reply(result.text) if is_group else await message.answer(result.text)
-
-    async def _flush_debounced_text(key: tuple[int, int]) -> None:
+    async def _flush_debounced_text(key: tuple[int, int], delay: float) -> None:
         try:
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(delay)
         except asyncio.CancelledError:
             return
+
         messages = debounce_buffers.pop(key, [])
         debounce_tasks.pop(key, None)
         if not messages:
@@ -273,26 +319,31 @@ async def main() -> None:
         is_group = _is_group_chat(last_msg)
         voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
 
-        stop_typing = asyncio.Event()
-        typing_task = asyncio.create_task(
-            _keep_chat_action(bot, last_msg.chat.id, ChatAction.TYPING, stop_typing)
-        )
         try:
-            result = await asyncio.to_thread(
-                engine.reply_rich,
-                last_msg.from_user.id,
-                tg_name,
-                combined_text,
-                last_msg.chat.id,
-                is_group,
-                voice_mode,
+            stop_typing = asyncio.Event()
+            typing_task = asyncio.create_task(
+                _keep_chat_action(bot, last_msg.chat.id, ChatAction.TYPING, stop_typing)
             )
-        finally:
-            stop_typing.set()
-            with suppress(Exception):
-                await typing_task
+            try:
+                result = await asyncio.to_thread(
+                    engine.reply_rich,
+                    last_msg.from_user.id,
+                    tg_name,
+                    combined_text,
+                    last_msg.chat.id,
+                    is_group,
+                    voice_mode,
+                )
+            finally:
+                stop_typing.set()
+                with suppress(Exception):
+                    await typing_task
 
-        await _send_jishuka_reply(last_msg, result, is_group)
+            await _send_jishuka_reply(last_msg, result, is_group)
+        except Exception:
+            logger.exception("Unhandled error while replying to user %s", last_msg.from_user.id)
+            with suppress(Exception):
+                await last_msg.answer("Voy, bir zum uzilish bo'ldi shekilli, yana bir yoz-chi 😅")
 
     @dp.message(Command("start"))
     async def cmd_start(message: Message) -> None:
@@ -678,6 +729,25 @@ async def main() -> None:
         lines = [f"• [{r['user_id']}] {r['text']}" for r in rows]
         await message.answer("Tushunilmagan oxirgi xabarlar (bularni `/teach` bilan o'rgatishingiz mumkin):\n\n" + "\n".join(lines))
 
+    @dp.message(Command("addsticker"))
+    async def cmd_addsticker(message: Message) -> None:
+        if not await _check_access(message, engine) or not message.from_user or not message.text:
+            return
+        tag = message.text.partition(" ")[2].strip().lower()
+        replied = message.reply_to_message
+        if not tag or not replied or not replied.sticker:
+            tags_map = await asyncio.to_thread(engine.list_sticker_tags)
+            existing = ", ".join(f"`{t}` ({c})" for t, c in tags_map.items()) or "hali yo'q"
+            await message.answer(
+                "Stikerga **reply** qilib `/addsticker teg` deb yozing.\n"
+                "Masalan: `/addsticker love` yoki `/addsticker blush` yoki `/addsticker laugh`\n"
+                f"Mavjud teglar: {existing}",
+                parse_mode="Markdown",
+            )
+            return
+        await asyncio.to_thread(engine.add_sticker, tag, replied.sticker.file_id, message.from_user.id)
+        await message.answer(f"✅ Stiker saqlandi (`{tag}`)! Endi Jishuka uni o'rni kelganda ishlatadi 😉", parse_mode="Markdown")
+
     @dp.message(Command("reset"))
     async def cmd_reset(message: Message) -> None:
         if not await _check_access(message, engine) or not message.from_user:
@@ -766,6 +836,31 @@ async def main() -> None:
                 await typing_task
         await _send_jishuka_reply(message, result, is_group)
 
+    @dp.message(F.sticker)
+    async def handle_sticker(message: Message) -> None:
+        if not await _check_access(message, engine) or not message.from_user or not message.sticker:
+            return
+        is_group = _is_group_chat(message)
+        if is_group and not (
+            message.reply_to_message
+            and message.reply_to_message.from_user
+            and message.reply_to_message.from_user.id == bot_id
+        ):
+            return
+        emoji = message.sticker.emoji or "😊"
+        tg_name = message.from_user.first_name or "Do'stim"
+        voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
+        result = await asyncio.to_thread(
+            engine.reply_rich,
+            message.from_user.id,
+            tg_name,
+            f"[Foydalanuvchi senga {emoji} stiker yubordi]",
+            message.chat.id,
+            is_group,
+            voice_mode,
+        )
+        await _send_jishuka_reply(message, result, is_group)
+
     @dp.message(F.text)
     async def handle_text(message: Message) -> None:
         if not await _check_access(message, engine) or not message.from_user or not message.text:
@@ -773,12 +868,15 @@ async def main() -> None:
         if not _should_reply_in_group(message, bot_id, bot_username):
             return
 
+        txt = message.text.strip()
+        delay = 0.5 if (txt.endswith((".", "?", "!")) or len(txt) >= 28) else 1.35
+
         key = (message.chat.id, message.from_user.id)
         debounce_buffers.setdefault(key, []).append(message)
         prev_task = debounce_tasks.get(key)
         if prev_task is not None and not prev_task.done():
             prev_task.cancel()
-        debounce_tasks[key] = asyncio.create_task(_flush_debounced_text(key))
+        debounce_tasks[key] = asyncio.create_task(_flush_debounced_text(key, delay))
 
     # Build aiohttp app for /, /ping (+ lazy proactive check), and optional /webhook
     app = web.Application()

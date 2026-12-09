@@ -64,7 +64,7 @@ def load_config() -> Config:
         database_url=os.getenv("DATABASE_URL", "").strip(),
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
-        tts_provider=os.getenv("TTS_PROVIDER", "gemini").strip().lower() or "gemini",
+        tts_provider=os.getenv("TTS_PROVIDER", "elevenlabs").strip().lower() or "elevenlabs",
         gemini_tts_voice=os.getenv("GEMINI_TTS_VOICE", "Leda").strip() or "Leda",
         elevenlabs_api_key=os.getenv("ELEVENLABS_API_KEY", "").strip(),
         elevenlabs_voice_id=os.getenv("ELEVENLABS_VOICE_ID", "EXAVITQu4vr4xnSDxMaL").strip() or "EXAVITQu4vr4xnSDxMaL",
