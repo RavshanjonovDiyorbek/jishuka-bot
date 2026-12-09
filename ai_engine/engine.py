@@ -22,7 +22,12 @@ from ai_engine.knowledge import (
 )
 from ai_engine.memory import MemoryStore
 from ai_engine.nlp import TfidfIndex, analyze_sentiment, extract_facts, normalize_text
-from ai_engine.web_tools import extract_urls, fetch_url_context, needs_web_search
+from ai_engine.web_tools import (
+    extract_urls,
+    fetch_daily_ai_news_headlines,
+    fetch_url_context,
+    needs_web_search,
+)
 
 logger = logging.getLogger("jishuka-engine")
 
@@ -1274,29 +1279,42 @@ class JishukaEngine:
         return comment[:500] if comment else None
 
     def generate_daily_ai_news(self, local_date_str: str) -> str | None:
-        """Generate a daily high-signal Google, Antigravity & AI news digest in Uzbek via Google Search."""
+        """Generate a daily high-signal Google, Antigravity & AI news digest in Uzbek from live RSS feeds."""
         if self.gemini is None:
             return None
+        headlines = fetch_daily_ai_news_headlines(max_per_feed=6)
+        headline_lines: list[str] = []
+        for item in headlines:
+            sec = item.get("section", "AI")
+            title = item.get("title", "")
+            pub = item.get("pub_date", "")
+            src = item.get("source", "")
+            meta = f" ({src}, {pub})" if src or pub else ""
+            if title:
+                headline_lines.append(f"- [{sec}] {title}{meta}")
+        rss_block = "\n".join(headline_lines) if headline_lines else "(Bugun RSS lentalaridan sarlavhalar olinmadi.)"
+
         system_prompt = (
             "Sen Jishukasan — AI va texnologiya yangiliklarini chuqur tushunadigan zamonaviy mutaxassis qiz. "
             "Telegram kanali uchun har kuni kechqurun (23:59) kunning eng sifatli, tekshirilgan AI yangiliklari dayjestini tayyorlaysan.\n"
             "QOIDALAR:\n"
-            "- Faqat Google Search orqali topilgan real, yangi va aniq faktlarni yoz — HECH QACHON uydirma/eski yangilik to'qima!\n"
+            "- Faqat quyida berilgan real RSS sarlavhalar asosida aniq va foydali xulosa yoz — HECH QACHON uydirma yangilik to'qima!\n"
             "- Uslub: o'zbek tilida ravon, lo'nda, professional va o'qishli (bullet-pointlar bilan).\n"
             "- Ikki asosiy bo'lim bo'lsin:\n"
-            "  1) 🌐 Google & Antigravity (Google DeepMind, Gemini, Google Antigravity, Google AI Studio / Vertex AI yangiliklari)\n"
-            "  2) 🤖 AI olamidagi eng muhim yangiliklar (OpenAI, Anthropic Claude, xAI, Meta, open-source AI, coding agentlar, yangi modellar va vositalar)\n"
-            "- Agar Google Antigravity bo'yicha bugun alohida yangilik chiqmagan bo'lsa, bor Google AI / Gemini yangiliklarini ber va buni halol qayd et.\n"
+            "  1) 🌐 Google & Antigravity (Google DeepMind, Gemini, Google Antigravity, Google AI Blog yangiliklari)\n"
+            "  2) 🤖 AI olamidagi eng muhim yangiliklar (OpenAI, Anthropic Claude, coding agentlar, yangi modellar va vositalar)\n"
+            "- Agar Google Antigravity bo'yicha ro'yxatda alohida band bo'lmasa, bor Google AI / Gemini yangiliklarini ber va Antigravity bo'yicha bugun alohida e'lon chiqmaganini halol qayd et.\n"
             "- Jami matn 3400 belgidan oshmasin (Telegram limiti uchun). Teglar ([mood:...], <voice>) ISHLATMA."
         )
         user_prompt = (
-            f"Bugungi sana: {local_date_str}.\n"
-            f"Google Search orqali bugun ({local_date_str}) va oxirgi 24 soat ichida chiqqan eng muhim yangiliklarni qidir:\n"
-            "1) Google, Gemini, Google Antigravity IDE/platforma va Google AI bo'yicha yangiliklar;\n"
-            "2) Umumiy AI dunyosi (yangi LLM, coding AI, agentlar, OpenAI, Anthropic, open-source) bo'yicha eng sara 4-6 ta yangilik.\n\n"
-            f"Shular asosida chiroyli Telegram kanal posti yoz (sarlavha: '🚀 Kunlik AI & Google Yangiliklari — {local_date_str}')."
+            f"Bugungi sana: {local_date_str}.\n\n"
+            f"REAL YANGILIK SARLAVHALARI (Google News & Google AI Blog):\n{rss_block}\n\n"
+            f"Shular ichidan eng muhim 5-7 tasini saralab, chiroyli Telegram kanal posti yoz "
+            f"(sarlavha: '🚀 Kunlik AI & Google Yangiliklari — {local_date_str}')."
         )
-        digest = self.gemini.generate_grounded_text(system_prompt, user_prompt, max_tokens=1600)
+        digest = self.gemini.generate_grounded_text(
+            system_prompt, user_prompt, max_tokens=1600, use_search_tool=False
+        )
         if not digest:
             return None
         cleaned = sanitize_uzbek_reply(digest) if "[mood:" in digest or "<voice" in digest else digest.strip()

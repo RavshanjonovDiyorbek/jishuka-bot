@@ -188,10 +188,34 @@ def _should_reply_in_group(message: Message, bot_id: int, bot_username: str) -> 
     return False
 
 
+_GROUP_ANONYMOUS_BOT_ID = 1087968824
+
+
+def _resolve_effective_user(message: Message, engine: JishukaEngine) -> tuple[int, str]:
+    """Map GroupAnonymousBot (1087968824) in a managed group back to the owner who added it."""
+    if message.from_user and message.from_user.id == _GROUP_ANONYMOUS_BOT_ID and message.sender_chat:
+        ch = engine.get_managed_channel(message.sender_chat.id)
+        if ch and ch.get("added_by"):
+            owner_id = int(ch["added_by"])
+            fallback_name = message.sender_chat.title or "Admin"
+            prof = engine.memory.get_or_create_user(owner_id, fallback_name)
+            display = str(prof.get("custom_name") or prof.get("tg_name") or fallback_name)
+            return owner_id, display
+    if message.from_user:
+        return message.from_user.id, (message.from_user.first_name or "Do'stim")
+    return 0, "Admin"
+
+
 async def _check_access(message: Message, engine: JishukaEngine) -> bool:
-    """Enforce admin-only access; notify politely in private chats, stay silent in groups."""
+    """Enforce admin-only access, including anonymous admins in their own managed groups/channels."""
     if not message.from_user:
         return False
+    if (
+        message.from_user.id == _GROUP_ANONYMOUS_BOT_ID
+        and message.sender_chat is not None
+        and await asyncio.to_thread(engine.is_managed_channel, message.sender_chat.id, False)
+    ):
+        return True
     is_adm = await asyncio.to_thread(engine.is_admin, message.from_user.id)
     if is_adm:
         return True
@@ -354,7 +378,12 @@ async def main() -> None:
                 return audio
         return None
 
-    async def _send_jishuka_reply(message: Message, result: ReplyResult, is_group: bool) -> None:
+    async def _send_jishuka_reply(
+        message: Message,
+        result: ReplyResult,
+        is_group: bool,
+        eff_user_id: int | None = None,
+    ) -> None:
         chat_id = message.chat.id
         if result.reaction:
             if result.reaction == last_reaction_by_chat.get(chat_id):
@@ -443,9 +472,10 @@ async def main() -> None:
         last_sticker_sent_by_chat[chat_id] = sent_sticker_now
 
         # Run deep memory extraction strictly AFTER reply delivery so TTS never competes for CPU/API
-        if result.message_count > 0 and result.message_count % 6 == 0 and message.from_user:
+        bg_uid = eff_user_id or (message.from_user.id if message.from_user else None)
+        if result.message_count > 0 and result.message_count % 6 == 0 and bg_uid:
             asyncio.create_task(
-                asyncio.to_thread(engine.refresh_memory_background, message.from_user.id, message.chat.id)
+                asyncio.to_thread(engine.refresh_memory_background, bg_uid, message.chat.id)
             )
 
     async def _flush_debounced_text(key: tuple[int, int], delay: float) -> None:
@@ -466,7 +496,7 @@ async def main() -> None:
         if not combined_text:
             return
 
-        tg_name = last_msg.from_user.first_name or "Do'stim"
+        eff_uid, tg_name = await asyncio.to_thread(_resolve_effective_user, last_msg, engine)
         is_group = _is_group_chat(last_msg)
         voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
 
@@ -478,7 +508,7 @@ async def main() -> None:
             try:
                 result = await asyncio.to_thread(
                     engine.reply_rich,
-                    last_msg.from_user.id,
+                    eff_uid,
                     tg_name,
                     combined_text,
                     last_msg.chat.id,
@@ -490,9 +520,9 @@ async def main() -> None:
                 with suppress(Exception):
                     await typing_task
 
-            await _send_jishuka_reply(last_msg, result, is_group)
+            await _send_jishuka_reply(last_msg, result, is_group, eff_user_id=eff_uid)
         except Exception:
-            logger.exception("Unhandled error while replying to user %s", last_msg.from_user.id)
+            logger.exception("Unhandled error while replying to user %s", eff_uid)
             with suppress(Exception):
                 await last_msg.answer("Voy, bir zum uzilish bo'ldi shekilli, yana bir yoz-chi 😅")
 
@@ -1192,8 +1222,22 @@ async def main() -> None:
         new_status = str(event.new_chat_member.status)
         if new_status in {"member", "administrator"}:
             actor = event.from_user
-            if actor is None or not await asyncio.to_thread(engine.is_admin, actor.id):
-                logger.warning("Unauthorized user (%s) added bot to %s (%s); leaving.", getattr(actor, "id", None), event.chat.id, event.chat.title)
+            actor_id = actor.id if actor else None
+            authorized_id: int | None = None
+            if actor_id is not None and await asyncio.to_thread(engine.is_admin, actor_id):
+                authorized_id = actor_id
+            elif actor_id == _GROUP_ANONYMOUS_BOT_ID and event.chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}:
+                try:
+                    chat_admins = await bot.get_chat_administrators(event.chat.id)
+                    for member in chat_admins:
+                        if await asyncio.to_thread(engine.is_admin, member.user.id):
+                            authorized_id = member.user.id
+                            break
+                except Exception as err:
+                    logger.warning("Failed to inspect admins for anonymous add (%s): %s", event.chat.id, err)
+
+            if authorized_id is None:
+                logger.warning("Unauthorized user (%s) added bot to %s (%s); leaving.", actor_id, event.chat.id, event.chat.title)
                 with suppress(Exception):
                     await bot.leave_chat(event.chat.id)
                 return
@@ -1204,12 +1248,12 @@ async def main() -> None:
                 event.chat.title or "",
                 event.chat.username or "",
                 ctype,
-                actor.id,
+                authorized_id,
             )
             if ctype == "channel":
                 with suppress(Exception):
                     await bot.send_message(
-                        chat_id=actor.id,
+                        chat_id=authorized_id,
                         text=(
                             f"✅ **{event.chat.title or event.chat.id}** kanali muvaffaqiyatli ulandi!\n"
                             "• Avto-kament ishlashi uchun botni kanalga **bog'langan kommentariya guruhiga** ham qo'shib qo'ying;\n"
@@ -1281,12 +1325,12 @@ async def main() -> None:
         try:
             buf = io.BytesIO()
             await bot.download(message.photo[-1], destination=buf)
-            tg_name = message.from_user.first_name or "Do'stim"
+            eff_uid, tg_name = await asyncio.to_thread(_resolve_effective_user, message, engine)
             is_group = _is_group_chat(message)
             voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
             result = await asyncio.to_thread(
                 engine.reply_media_rich,
-                message.from_user.id,
+                eff_uid,
                 tg_name,
                 buf.getvalue(),
                 "image/jpeg",
@@ -1299,7 +1343,7 @@ async def main() -> None:
             stop_typing.set()
             with suppress(Exception):
                 await typing_task
-        await _send_jishuka_reply(message, result, is_group)
+        await _send_jishuka_reply(message, result, is_group, eff_user_id=eff_uid)
 
     @dp.message(F.document)
     async def handle_document(message: Message) -> None:
@@ -1406,7 +1450,7 @@ async def main() -> None:
         typing_task = asyncio.create_task(
             _keep_chat_action(bot, message.chat.id, ChatAction.TYPING, stop_typing)
         )
-        tg_name = message.from_user.first_name or "Do'stim"
+        eff_uid, tg_name = await asyncio.to_thread(_resolve_effective_user, message, engine)
         is_group = _is_group_chat(message)
         voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
         caption = (message.caption or "").strip()
@@ -1420,7 +1464,7 @@ async def main() -> None:
                 return
             result = await asyncio.to_thread(
                 engine.reply_media_rich,
-                message.from_user.id,
+                eff_uid,
                 tg_name,
                 buf.getvalue(),
                 media_mime,
@@ -1433,7 +1477,7 @@ async def main() -> None:
             stop_typing.set()
             with suppress(Exception):
                 await typing_task
-        await _send_jishuka_reply(message, result, is_group)
+        await _send_jishuka_reply(message, result, is_group, eff_user_id=eff_uid)
 
     @dp.message(F.voice)
     async def handle_voice(message: Message) -> None:
@@ -1448,12 +1492,12 @@ async def main() -> None:
         try:
             buf = io.BytesIO()
             await bot.download(message.voice, destination=buf)
-            tg_name = message.from_user.first_name or "Do'stim"
+            eff_uid, tg_name = await asyncio.to_thread(_resolve_effective_user, message, engine)
             is_group = _is_group_chat(message)
             voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
             result = await asyncio.to_thread(
                 engine.reply_media_rich,
-                message.from_user.id,
+                eff_uid,
                 tg_name,
                 buf.getvalue(),
                 "audio/ogg",
@@ -1466,7 +1510,7 @@ async def main() -> None:
             stop_typing.set()
             with suppress(Exception):
                 await typing_task
-        await _send_jishuka_reply(message, result, is_group)
+        await _send_jishuka_reply(message, result, is_group, eff_user_id=eff_uid)
 
     @dp.message(F.sticker)
     async def handle_sticker(message: Message) -> None:
@@ -1496,18 +1540,18 @@ async def main() -> None:
         ):
             return
         emoji = message.sticker.emoji or "😊"
-        tg_name = message.from_user.first_name or "Do'stim"
+        eff_uid, tg_name = await asyncio.to_thread(_resolve_effective_user, message, engine)
         voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
         result = await asyncio.to_thread(
             engine.reply_rich,
-            message.from_user.id,
+            eff_uid,
             tg_name,
             f"[Foydalanuvchi senga {emoji} stiker yubordi]",
             message.chat.id,
             is_group,
             voice_mode,
         )
-        await _send_jishuka_reply(message, result, is_group)
+        await _send_jishuka_reply(message, result, is_group, eff_user_id=eff_uid)
 
     @dp.message(F.text)
     async def handle_text(message: Message) -> None:

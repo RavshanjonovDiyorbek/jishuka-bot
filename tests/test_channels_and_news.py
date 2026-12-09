@@ -8,11 +8,12 @@ import shutil
 import tempfile
 import unittest
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
 from ai_engine import JishukaEngine
 from ai_engine.proactive import ProactiveEngine
+from ai_engine.web_tools import _parse_rss_items
 from config import Config
 
 
@@ -82,7 +83,18 @@ class ChannelsAndNewsTests(unittest.TestCase):
         )
         self.engine.gemini = stub
 
-        digest = self.engine.generate_daily_ai_news("2026-12-09")
+        fake_headlines = [
+            {
+                "section": "Google & Antigravity",
+                "title": "Google Antigravity 2.0 release",
+                "pub_date": "Wed, 09 Dec 2026",
+                "source": "Google Blog",
+                "link": "https://blog.google",
+            }
+        ]
+        with patch("ai_engine.engine.fetch_daily_ai_news_headlines", return_value=fake_headlines):
+            digest = self.engine.generate_daily_ai_news("2026-12-09")
+
         self.assertIsNotNone(digest)
         assert digest is not None
         self.assertIn("2026-12-09", digest)
@@ -90,7 +102,24 @@ class ChannelsAndNewsTests(unittest.TestCase):
         stub.generate_grounded_text.assert_called_once()
         _, user_prompt = stub.generate_grounded_text.call_args.args[:2]
         self.assertIn("2026-12-09", user_prompt)
-        self.assertIn("Antigravity", user_prompt)
+        self.assertIn("Google Antigravity 2.0 release", user_prompt)
+        self.assertFalse(stub.generate_grounded_text.call_args.kwargs.get("use_search_tool", True))
+
+    def test_parse_rss_items_extracts_titles_and_handles_invalid_xml(self) -> None:
+        sample_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>Google Gemini 3.5 Flash launched</title>
+            <pubDate>Wed, 09 Dec 2026 12:00:00 GMT</pubDate>
+            <source>Google AI</source>
+            <link>https://blog.google/ai</link>
+          </item>
+        </channel></rss>"""
+        items = _parse_rss_items(sample_xml, "Google & Antigravity")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["title"], "Google Gemini 3.5 Flash launched")
+        self.assertEqual(items[0]["source"], "Google AI")
+        self.assertEqual(_parse_rss_items("<broken", "Test"), [])
 
     def test_daily_news_scheduler_2359_and_no_double_post(self) -> None:
         self.engine.add_managed_channel(

@@ -557,8 +557,9 @@ class GeminiClient:
                 data, status = self._post_generate_with_models(
                     all_candidates, grounded_payload, timeout=req_timeout
                 )
-                if data is None and status == 400:
-                    logger.info("Google Search tool rejected (400); retrying without tools")
+                if data is None and status in (400, 429):
+                    logger.info("Google Search tool rejected/rate-limited (%s); retrying without tools", status)
+                    self._key_cooldown_until.clear()
                     data, _ = self._post_generate_with_models(
                         all_candidates, base_payload, timeout=req_timeout
                     )
@@ -596,6 +597,7 @@ class GeminiClient:
         system_prompt: str,
         user_prompt: str,
         max_tokens: int = 1600,
+        use_search_tool: bool = False,
     ) -> str | None:
         """Generate grounded long-form text (e.g., daily Google/Antigravity/AI news digest)."""
         if not self.api_keys or not user_prompt.strip():
@@ -610,14 +612,18 @@ class GeminiClient:
                 "maxOutputTokens": max_tokens,
             },
         }
-        grounded_payload = dict(base_payload)
-        grounded_payload["tools"] = [{"google_search": {}}]
-
         all_candidates = [self.model] + [m for m in _GEMINI_FALLBACK_MODELS if m != self.model]
         news_timeout = httpx.Timeout(connect=5.0, read=45.0, write=15.0, pool=5.0)
-        data, status = self._post_generate_with_models(all_candidates, grounded_payload, timeout=news_timeout)
-        if data is None and status == 400:
-            logger.info("Grounded news search tool rejected (400); retrying without tools")
+        data: dict[str, Any] | None = None
+        if use_search_tool:
+            grounded_payload = dict(base_payload)
+            grounded_payload["tools"] = [{"google_search": {}}]
+            data, status = self._post_generate_with_models(all_candidates, grounded_payload, timeout=news_timeout)
+            if data is None and status in (400, 429):
+                logger.info("Grounded news search tool rejected/rate-limited (%s); retrying without tools", status)
+                self._key_cooldown_until.clear()
+                data, _ = self._post_generate_with_models(all_candidates, base_payload, timeout=news_timeout)
+        else:
             data, _ = self._post_generate_with_models(all_candidates, base_payload, timeout=news_timeout)
         if data is None:
             return None

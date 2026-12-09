@@ -7,6 +7,7 @@ import ipaddress
 import logging
 import re
 import socket
+import xml.etree.ElementTree as ET
 from urllib.parse import quote, urljoin, urlparse
 
 import httpx
@@ -200,3 +201,81 @@ def needs_web_search(text: str) -> bool:
     if not lowered:
         return False
     return any(kw in lowered for kw in _SEARCH_KEYWORDS)
+
+
+_AI_NEWS_RSS_FEEDS: tuple[tuple[str, str], ...] = (
+    (
+        "Google & Antigravity",
+        "https://news.google.com/rss/search?q=Google+Gemini+OR+%22Google+Antigravity%22+OR+DeepMind+when:2d&hl=en-US&gl=US&ceid=US:en",
+    ),
+    (
+        "Google AI Blog",
+        "https://blog.google/technology/ai/rss/",
+    ),
+    (
+        "Global AI",
+        "https://news.google.com/rss/search?q=OpenAI+OR+Anthropic+OR+Claude+OR+%22AI+agent%22+OR+LLM+when:2d&hl=en-US&gl=US&ceid=US:en",
+    ),
+)
+
+
+def _parse_rss_items(xml_text: str, section: str, max_items: int = 6) -> list[dict[str, str]]:
+    """Parse RSS XML <item> elements safely into structured headline dicts."""
+    if not xml_text or not xml_text.strip():
+        return []
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as err:
+        logger.warning("RSS parse error (%s): %s", section, err)
+        return []
+
+    items: list[dict[str, str]] = []
+    for elem in root.findall(".//item"):
+        title = (elem.findtext("title") or "").strip()
+        if not title:
+            continue
+        pub_date = (elem.findtext("pubDate") or "").strip()[:25]
+        link = (elem.findtext("link") or "").strip()
+        source_el = elem.find("source")
+        source = (source_el.text or "").strip() if source_el is not None and source_el.text else ""
+        items.append(
+            {
+                "section": section,
+                "title": _SPACE_RE.sub(" ", html.unescape(title)),
+                "pub_date": pub_date,
+                "source": source,
+                "link": link,
+            }
+        )
+        if len(items) >= max_items:
+            break
+    return items
+
+
+def fetch_daily_ai_news_headlines(max_per_feed: int = 6) -> list[dict[str, str]]:
+    """Fetch fresh Google, Antigravity & global AI headlines from free public RSS feeds."""
+    collected: list[dict[str, str]] = []
+    seen_prefixes: set[str] = set()
+    try:
+        with httpx.Client(
+            follow_redirects=True,
+            timeout=httpx.Timeout(connect=4.0, read=10.0, write=4.0, pool=4.0),
+            headers={"User-Agent": "Mozilla/5.0 (compatible; JishukaNewsBot/1.0)"},
+        ) as client:
+            for section, feed_url in _AI_NEWS_RSS_FEEDS:
+                try:
+                    resp = client.get(feed_url)
+                    if resp.status_code != 200:
+                        logger.warning("RSS fetch HTTP %s (%s)", resp.status_code, section)
+                        continue
+                    for item in _parse_rss_items(resp.text, section, max_items=max_per_feed):
+                        prefix = item["title"][:48].lower()
+                        if prefix in seen_prefixes:
+                            continue
+                        seen_prefixes.add(prefix)
+                        collected.append(item)
+                except Exception as err:
+                    logger.warning("RSS fetch failed (%s): %s", section, err)
+    except Exception as err:
+        logger.warning("fetch_daily_ai_news_headlines client error: %s", err)
+    return collected
