@@ -761,6 +761,7 @@ class JishukaEngine:
         sticker_tag: str | None = None
         bubbles: list[str] = []
         media_note: str | None = None
+        media_failed = raw_reply is None
         if raw_reply:
             parsed = parse_dual_reply(raw_reply)
             if parsed["mood"] and parsed["mood"] in MOODS:
@@ -821,7 +822,11 @@ class JishukaEngine:
             text=visible_text,
             voice_script=voice_script,
             mood=final_mood,
-            send_voice=self.should_send_voice(visible_text, final_mood, is_audio, voice_mode, is_group),
+            send_voice=(
+                False
+                if media_failed
+                else self.should_send_voice(visible_text, final_mood, is_audio, voice_mode, is_group)
+            ),
             reaction=reaction,
             sticker_tag=sticker_tag,
             bubbles=bubbles,

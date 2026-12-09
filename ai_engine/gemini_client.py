@@ -15,8 +15,10 @@ import httpx
 logger = logging.getLogger("jishuka-gemini")
 
 _GEMINI_FALLBACK_MODELS = (
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-latest",
     "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
 )
 
 _GEMINI_IMAGE_MODELS = (
@@ -288,11 +290,11 @@ class GeminiClient:
     def __init__(
         self,
         api_key: str | list[str] | tuple[str, ...],
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-3.5-flash",
     ) -> None:
         self.api_keys: list[str] = _normalize_keys(api_key)
         self.api_key: str = self.api_keys[0] if self.api_keys else ""
-        self.model = model.strip() or "gemini-2.5-flash"
+        self.model = model.strip() or "gemini-3.5-flash"
         self._bad_models_until: dict[str, float] = {}
         self._key_cooldown_until: dict[int, float] = {}
         self._key_cursor: int = 0
