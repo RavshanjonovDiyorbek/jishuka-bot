@@ -319,7 +319,7 @@ def register_dashboard_routes(
 
         if not _is_authorized(request, expected_token):
             err = '<div class="err">Noto\'g\'ri token, qayta urinib ko\'ring.</div>' if query_token else ""
-            return web.Response(text=_LOGIN_HTML.format(error_html=err), content_type="text/html")
+            return web.Response(text=_LOGIN_HTML.replace("{error_html}", err), content_type="text/html")
 
         return web.Response(text=_DASHBOARD_HTML, content_type="text/html")
 

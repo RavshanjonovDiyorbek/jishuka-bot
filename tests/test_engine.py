@@ -10,7 +10,7 @@ import unittest
 from datetime import datetime, timezone
 
 from ai_engine import JishukaEngine
-from ai_engine.dashboard import get_dashboard_token
+from ai_engine.dashboard import _LOGIN_HTML, get_dashboard_token
 from ai_engine.emotion import circadian_energy, update_emotional_state
 from ai_engine.gemini_client import (
     GeminiClient,
@@ -520,6 +520,8 @@ class JishukaEngineTests(unittest.TestCase):
 
         cfg_explicit = Config(**{**cfg_auto.__dict__, "dashboard_token": "my-secret-token"})
         self.assertEqual(get_dashboard_token(cfg_explicit), "my-secret-token")
+        rendered = _LOGIN_HTML.replace("{error_html}", "")
+        self.assertIn("Jishuka Control Panel", rendered)
 
 
 if __name__ == "__main__":
