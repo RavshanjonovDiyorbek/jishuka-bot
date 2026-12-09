@@ -513,7 +513,8 @@ class GeminiClient:
                 "generationConfig": {
                     "temperature": 0.76,
                     "topP": 0.95,
-                    "maxOutputTokens": 650,
+                    "maxOutputTokens": 1536,
+                    "thinkingConfig": {"thinkingBudget": 0},
                 },
             }
 
@@ -564,7 +565,13 @@ class GeminiClient:
                         all_candidates, base_payload, timeout=req_timeout
                     )
             else:
-                data, _ = self._post_generate_with_models(all_candidates, base_payload, timeout=req_timeout)
+                data, status = self._post_generate_with_models(all_candidates, base_payload, timeout=req_timeout)
+                if data is None and status == 400:
+                    no_think_payload = dict(base_payload)
+                    gc = dict(base_payload.get("generationConfig", {}))
+                    gc.pop("thinkingConfig", None)
+                    no_think_payload["generationConfig"] = gc
+                    data, _ = self._post_generate_with_models(all_candidates, no_think_payload, timeout=req_timeout)
 
         if data is None:
             return None
@@ -596,7 +603,7 @@ class GeminiClient:
         self,
         system_prompt: str,
         user_prompt: str,
-        max_tokens: int = 1600,
+        max_tokens: int = 4096,
         use_search_tool: bool = False,
     ) -> str | None:
         """Generate grounded long-form text (e.g., daily Google/Antigravity/AI news digest)."""
@@ -610,11 +617,13 @@ class GeminiClient:
                 "temperature": 0.55,
                 "topP": 0.95,
                 "maxOutputTokens": max_tokens,
+                "thinkingConfig": {"thinkingBudget": 0},
             },
         }
         all_candidates = [self.model] + [m for m in _GEMINI_FALLBACK_MODELS if m != self.model]
         news_timeout = httpx.Timeout(connect=5.0, read=45.0, write=15.0, pool=5.0)
         data: dict[str, Any] | None = None
+        status: int | None = None
         if use_search_tool:
             grounded_payload = dict(base_payload)
             grounded_payload["tools"] = [{"google_search": {}}]
@@ -622,9 +631,16 @@ class GeminiClient:
             if data is None and status in (400, 429):
                 logger.info("Grounded news search tool rejected/rate-limited (%s); retrying without tools", status)
                 self._key_cooldown_until.clear()
-                data, _ = self._post_generate_with_models(all_candidates, base_payload, timeout=news_timeout)
+                data, status = self._post_generate_with_models(all_candidates, base_payload, timeout=news_timeout)
         else:
-            data, _ = self._post_generate_with_models(all_candidates, base_payload, timeout=news_timeout)
+            data, status = self._post_generate_with_models(all_candidates, base_payload, timeout=news_timeout)
+
+        if data is None and status == 400:
+            no_think_payload = dict(base_payload)
+            gc = dict(base_payload.get("generationConfig", {}))
+            gc.pop("thinkingConfig", None)
+            no_think_payload["generationConfig"] = gc
+            data, _ = self._post_generate_with_models(all_candidates, no_think_payload, timeout=news_timeout)
         if data is None:
             return None
 

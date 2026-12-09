@@ -1313,7 +1313,7 @@ class JishukaEngine:
             f"(sarlavha: '🚀 Kunlik AI & Google Yangiliklari — {local_date_str}')."
         )
         digest = self.gemini.generate_grounded_text(
-            system_prompt, user_prompt, max_tokens=1600, use_search_tool=False
+            system_prompt, user_prompt, max_tokens=4096, use_search_tool=False
         )
         if not digest:
             return None

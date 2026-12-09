@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -16,6 +18,17 @@ from ai_engine.tts import ElevenLabsTTS, FishAudioTTS, GeminiTTS, KotibTTS
 from config import Config
 
 logger = logging.getLogger("jishuka-proactive")
+
+_BOLD_MD_RE = re.compile(r"\*\*([^*\n]+?)\*\*")
+_ITALIC_MD_RE = re.compile(r"(?:(?<=^)|(?<=\s))\*([^*\s\n][^*\n]*?)\*(?=\s|$|[.,!?:;])")
+
+
+def _markdown_to_telegram_html(text: str) -> str:
+    """Escape HTML and convert **bold** / *italic* markdown spans to Telegram HTML."""
+    escaped = html.escape(text, quote=False)
+    converted = _BOLD_MD_RE.sub(r"<b>\1</b>", escaped)
+    converted = _ITALIC_MD_RE.sub(r"<i>\1</i>", converted)
+    return converted
 
 
 class ProactiveEngine:
@@ -123,6 +136,32 @@ class ProactiveEngine:
                 logger.warning("Explicit reminder send failed for %s: %s", uid, err)
         return sent
 
+    async def _send_news_to_channels(self, channels: list[dict[str, Any]], digest: str) -> int:
+        html_text = _markdown_to_telegram_html(digest)
+        sent = 0
+        for ch in channels:
+            ch_id = int(ch["chat_id"])
+            try:
+                await self.bot.send_message(
+                    chat_id=ch_id,
+                    text=html_text,
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
+                )
+                sent += 1
+            except Exception as err:
+                logger.warning("HTML AI news send failed for channel %s (%s); retrying plain text", ch_id, err)
+                try:
+                    await self.bot.send_message(
+                        chat_id=ch_id,
+                        text=digest,
+                        disable_web_page_preview=True,
+                    )
+                    sent += 1
+                except Exception as plain_err:
+                    logger.warning("AI news send failed for channel %s: %s", ch_id, plain_err)
+        return sent
+
     async def _check_daily_news_unlocked(self, local_dt: datetime) -> int:
         if local_dt.hour == 23 and local_dt.minute >= 59:
             target_date = local_dt.strftime("%Y-%m-%d")
@@ -146,18 +185,7 @@ class ProactiveEngine:
         if not digest:
             return 0
 
-        sent = 0
-        for ch in channels:
-            ch_id = int(ch["chat_id"])
-            try:
-                await self.bot.send_message(
-                    chat_id=ch_id,
-                    text=digest,
-                    disable_web_page_preview=True,
-                )
-                sent += 1
-            except Exception as err:
-                logger.warning("Daily AI news send failed for channel %s: %s", ch_id, err)
+        sent = await self._send_news_to_channels(channels, digest)
         if sent > 0:
             await asyncio.to_thread(self.engine.set_setting, "last_ai_news_date", target_date)
         return sent
@@ -176,18 +204,7 @@ class ProactiveEngine:
             digest = await asyncio.to_thread(self.engine.generate_daily_ai_news, local_date)
             if not digest:
                 return 0, len(channels), None
-            sent = 0
-            for ch in channels:
-                ch_id = int(ch["chat_id"])
-                try:
-                    await self.bot.send_message(
-                        chat_id=ch_id,
-                        text=digest,
-                        disable_web_page_preview=True,
-                    )
-                    sent += 1
-                except Exception as err:
-                    logger.warning("Manual AI news send failed for channel %s: %s", ch_id, err)
+            sent = await self._send_news_to_channels(channels, digest)
             if sent > 0:
                 await asyncio.to_thread(self.engine.set_setting, "last_ai_news_date", local_date)
             return sent, len(channels), digest
