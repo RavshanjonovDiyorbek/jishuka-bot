@@ -67,6 +67,12 @@ _TASHKENT_WHOLE_SWAPS: list[tuple[re.Pattern[str], Any]] = [
     (re.compile(r"\bqayerda\b", re.IGNORECASE), _case_repl("qatta")),
     (re.compile(r"\bqayerga\b", re.IGNORECASE), _case_repl("qatga")),
     (re.compile(r"\bqayerdan\b", re.IGNORECASE), _case_repl("qattan")),
+    (re.compile(r"\bkeyinroq\b", re.IGNORECASE), _case_repl("keyinro")),
+    (re.compile(r"\baytaman\b", re.IGNORECASE), _case_repl("etaman")),
+    (re.compile(r"\baytib\b", re.IGNORECASE), _case_repl("etib")),
+    (re.compile(r"\bbilmayman\b", re.IGNORECASE), _case_repl("bilmiman")),
+    (re.compile(r"\buxlayman\b", re.IGNORECASE), _case_repl("uxliman")),
+    (re.compile(r"\bbiroz\b", re.IGNORECASE), _case_repl("sal")),
     (re.compile(r"\bmening\b", re.IGNORECASE), _case_repl("mani")),
     (re.compile(r"\bsening\b", re.IGNORECASE), _case_repl("sani")),
     (re.compile(r"\bmenga\b", re.IGNORECASE), _case_repl("manga")),
@@ -82,6 +88,9 @@ _TASHKENT_SUFFIX_SWAPS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"([a-zA-Z'ʻ]{2,})larga\b", re.IGNORECASE), r"\1laga"),
     (re.compile(r"([a-zA-Z'ʻ]{2,})larda\b", re.IGNORECASE), r"\1lada"),
     (re.compile(r"([a-zA-Z'ʻ]{2,})sangiz\b", re.IGNORECASE), r"\1sez"),
+    (re.compile(r"([a-zA-Z'ʻ]{3,})dingmi\b", re.IGNORECASE), r"\1dinmi"),
+    (re.compile(r"([a-zA-Z'ʻ]{3,})sang-chi\b", re.IGNORECASE), r"\1senchi"),
+    (re.compile(r"([a-zA-Z'ʻ]{3,})sang\b", re.IGNORECASE), r"\1sen"),
     (re.compile(r"([a-zA-Z'ʻ]{2,})yapman\b", re.IGNORECASE), r"\1vomman"),
     (re.compile(r"([a-zA-Z'ʻ]{2,})yapsan\b", re.IGNORECASE), r"\1vosan"),
     (re.compile(r"([a-zA-Z'ʻ]{2,})yapti\b", re.IGNORECASE), r"\1votti"),
@@ -181,20 +190,20 @@ KOTIB_VOICES: list[tuple[str, str]] = [
 ]
 
 MOOD_VOCAL_DIRECTIONS: dict[str, str] = {
-    "playful": "calm, casual, relaxed Tashkent phone voice; NO acting, NO bubbly announcer pitch jumps, steady syllable-timed Uzbek cadence",
-    "flirty": "soft, relaxed, unhurried late-evening Tashkent phone voice; NO acting, NO theatrical pauses, quiet everyday warmth",
-    "warm": "gentle, natural, reassuring everyday Tashkent phone voice; NO announcer diction, calm steady tone",
-    "confident": "calm, relaxed, naturally assured Tashkent conversational voice; NO theatrical projection",
-    "battle": "focused, steady, direct everyday Tashkent voice; NO shouting or cartoon acting",
-    "annoyed": "mildly flat, unbothered, slightly dry casual Tashkent voice; NO exaggerated cartoon pouting",
+    "playful": "Light, casual everyday smile in the voice, calm and unhurried, zero theatrical bounce",
+    "flirty": "Soft, warm, close-mic quiet evening tone, relaxed low pitch, gentle downward inflection at sentence ends",
+    "warm": "Calm, caring, relaxed everyday phone-call warmth, completely natural and unscripted",
+    "confident": "Clear, composed, matter-of-fact casual confidence without announcer energy",
+    "battle": "Focused, slightly brisk conversational pace, steady and grounded",
+    "annoyed": "Mildly tired, dry casual pout, flat low-key tone without overacting",
 }
 
-# Telephone-acoustics DSP chain: rolls off synthetic >7.6kHz harmonics and avoids heavy dynaudnorm
+# Telephone-acoustics DSP chain: natural smartphone mic warmth without metallic 3kHz boost or dynaudnorm
 _MIC_FILTER_CHAIN = (
-    "highpass=f=85,lowpass=f=7600,"
-    "equalizer=f=200:width_type=o:width=1.2:g=1.2,"
-    "acompressor=threshold=-16dB:ratio=1.6:attack=25:release=250:makeup=1.0dB,"
-    "alimiter=limit=0.92"
+    "highpass=f=80,lowpass=f=8200,"
+    "equalizer=f=210:width_type=o:width=1.2:g=1.0,"
+    "acompressor=threshold=-15dB:ratio=1.7:attack=25:release=250:makeup=1.2dB,"
+    "alimiter=limit=0.93"
 )
 
 
@@ -726,14 +735,15 @@ class GeminiTTS:
         dyn_suffix = f" ({'; '.join(extra_dyn)})" if extra_dyn else ""
 
         return (
-            "Direction metadata only — speak ONLY #### TRANSCRIPT aloud.\n\n"
+            "Read ONLY the Uzbek line under #### TRANSCRIPT. Never read headers or directions aloud.\n\n"
             "# AUDIO PROFILE\n"
-            "Jishuka, 21yo Tashkent Uzbek woman. Quiet, natural phone voice — never an actress, announcer, or cartoon character.\n\n"
+            "21-year-old native Tashkent Uzbek girl speaking casually on her phone. Natural middle-low female timbre, relaxed jaw, effortless everyday voice.\n\n"
             "## THE SCENE\n"
-            f"Sending a quick casual Telegram voice message on her phone to {target_name}.\n\n"
+            f"Quiet room, casual real-life phone/Telegram voice note to {target_name}. Completely unscripted — NOT a voiceover, NOT a commercial, NOT an anime dub.\n\n"
             "### DIRECTOR'S NOTES\n"
-            "- Native colloquial Tashkent Uzbek phonetics: deep uvular q and gʻ, rounded oʻ, steady syllable-timed Uzbek rhythm without English stress-timed pitch jumps.\n"
-            f"- Delivery: {mood_dir}{dyn_suffix}. Keep pitch natural and relaxed; NO acting, NO exaggerated excitement or fake giggles.\n\n"
+            "- Anti-Acting Rule: ZERO voice acting, ZERO bubbly announcer energy, ZERO theatrical pitch jumps or fake giggles. Keep pitch contour flat, calm, and understated like a real casual phone call.\n"
+            "- Uzbek Rhythm & Phonetics: Strict syllable-timed Tashkent Uzbek cadence (equal syllable timing, NEVER American stress-timed bounce or English schwa vowel reduction). Use soft unaspirated 't', 'p', 'k' (no English air puff), authentic back uvular 'q' and 'gʻ', and soft rounded 'oʻ'.\n"
+            f"- Pacing & Ending: {mood_dir}{dyn_suffix}. Smooth natural conversational flow (~1.05x casual speed), brief micro-breath only at commas/ellipses, and let the voice drop gently into a soft, relaxed lower pitch on the final word of each sentence.\n\n"
             "#### TRANSCRIPT\n"
             f"{transcript}"
         )

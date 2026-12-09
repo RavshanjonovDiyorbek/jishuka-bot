@@ -329,20 +329,25 @@ class JishukaEngineTests(unittest.TestCase):
         self.assertEqual(len(self.engine.memory.get_due_followups("2026-12-09T12:00:00+00:00")), 0)
 
     def test_gemini_tts_anti_acting_and_tashkent_spoken(self) -> None:
-        spoken = to_tashkent_spoken("Men hozir senga xabarlarni qayerda yozishni tashlayman")
+        spoken = to_tashkent_spoken(
+            "Men hozir senga xabarlarni qayerda yozishni biroz keyinroq aytaman, boshladingmi?"
+        )
         self.assertIn("Man", spoken)
         self.assertIn("hozi", spoken)
         self.assertIn("sanga", spoken)
         self.assertIn("xabarlani", spoken)
         self.assertIn("qatta", spoken)
-        self.assertIn("tashiman", spoken)
+        self.assertIn("sal", spoken)
+        self.assertIn("keyinro", spoken)
+        self.assertIn("etaman", spoken)
+        self.assertIn("boshladinmi", spoken)
 
         gtts = GeminiTTS("fake-key", "Despina")
         try:
             prompt = gtts._prepare_prompt("Voooy jonim... [giggles] men hozir boraman!", "flirty", is_owner=True, target_name="Diyorbek")
             self.assertIn("# AUDIO PROFILE", prompt)
             self.assertIn("#### TRANSCRIPT", prompt)
-            self.assertIn("NO acting", prompt)
+            self.assertIn("ZERO voice acting", prompt)
             self.assertNotIn("[giggles]", prompt)
             self.assertIn("man hozi", prompt.lower())
         finally:
