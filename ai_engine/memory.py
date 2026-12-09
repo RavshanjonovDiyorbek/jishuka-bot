@@ -29,10 +29,18 @@ class MemoryStore:
         self.db_backend = "PostgreSQL" if self.is_postgres else "SQLite"
         self._lock = threading.RLock()
         self._conn: Any = None
-        self._admins_cache: set[int] | None = None
-        self._settings_cache: dict[str, str] | None = None
+        self._admins_cache: frozenset[int] = frozenset()
+        self._settings_cache: dict[str, str] = {}
         self._connect()
         self._init_schema()
+        self._preload_caches()
+
+    def _preload_caches(self) -> None:
+        """Warm lock-free caches for admins and settings during startup."""
+        admin_rows = self._fetchall("SELECT user_id FROM admins ORDER BY created_at ASC")
+        self._admins_cache = frozenset(int(r["user_id"]) for r in admin_rows)
+        setting_rows = self._fetchall("SELECT key, value FROM bot_settings")
+        self._settings_cache = {str(r["key"]): str(r["value"]) for r in setting_rows}
 
     def _connect(self) -> None:
         if self.is_postgres:
@@ -252,6 +260,17 @@ class MemoryStore:
                     created_at TEXT NOT NULL
                 )
                 """,
+                """
+                CREATE TABLE IF NOT EXISTS reminders (
+                    id SERIAL PRIMARY KEY,
+                    user_id BIGINT NOT NULL,
+                    chat_id BIGINT DEFAULT 0,
+                    reminder_text TEXT NOT NULL,
+                    remind_at TEXT NOT NULL,
+                    done INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL
+                )
+                """,
                 # Safe migrations for pre-existing tables
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS summary TEXT",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_user_msg_at TEXT",
@@ -262,6 +281,7 @@ class MemoryStore:
                 "ALTER TABLE messages ADD COLUMN IF NOT EXISTS chat_id BIGINT DEFAULT 0",
                 "ALTER TABLE stickers ADD COLUMN IF NOT EXISTS media_type TEXT DEFAULT 'sticker'",
                 "CREATE INDEX IF NOT EXISTS idx_messages_user_chat_id ON messages (user_id, chat_id, id DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders (done, remind_at)",
             ]
             for stmt in stmts:
                 self._exec(stmt)
@@ -368,6 +388,16 @@ class MemoryStore:
                             added_by INTEGER,
                             created_at TEXT NOT NULL
                         );
+
+                        CREATE TABLE IF NOT EXISTS reminders (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            user_id INTEGER NOT NULL,
+                            chat_id INTEGER DEFAULT 0,
+                            reminder_text TEXT NOT NULL,
+                            remind_at TEXT NOT NULL,
+                            done INTEGER DEFAULT 0,
+                            created_at TEXT NOT NULL
+                        );
                         """
                     )
 
@@ -393,6 +423,9 @@ class MemoryStore:
 
                 self._exec(
                     "CREATE INDEX IF NOT EXISTS idx_messages_user_chat_id ON messages (user_id, chat_id, id DESC)"
+                )
+                self._exec(
+                    "CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders (done, remind_at)"
                 )
 
     def close(self) -> None:
@@ -580,6 +613,34 @@ class MemoryStore:
         """Mark an episodic memory as followed-up."""
         self._exec("UPDATE episodic_memories SET done = 1 WHERE id = ?", (memory_id,))
 
+    def add_reminder(
+        self,
+        user_id: int,
+        chat_id: int,
+        reminder_text: str,
+        remind_at: str,
+    ) -> None:
+        """Schedule an exact-time explicit reminder."""
+        cleaned = reminder_text.strip()
+        if not cleaned or not remind_at:
+            return
+        self._exec(
+            "INSERT INTO reminders (user_id, chat_id, reminder_text, remind_at, done, created_at) VALUES (?, ?, ?, ?, 0, ?)",
+            (user_id, chat_id, cleaned[:240], remind_at, _utc_now()),
+        )
+
+    def get_due_reminders(self, now_iso: str, limit: int = 5) -> list[dict[str, Any]]:
+        """Return due undelivered explicit reminders ordered by remind_at."""
+        return self._fetchall(
+            "SELECT id, user_id, chat_id, reminder_text, remind_at FROM reminders "
+            "WHERE done = 0 AND remind_at <= ? ORDER BY remind_at ASC LIMIT ?",
+            (now_iso, limit),
+        )
+
+    def mark_reminder_done(self, reminder_id: int) -> None:
+        """Mark an explicit reminder as delivered."""
+        self._exec("UPDATE reminders SET done = 1 WHERE id = ?", (reminder_id,))
+
     def get_proactive_candidates(self) -> list[dict[str, Any]]:
         """Return users eligible for proactive check-ins (proactive_streak == 0)."""
         return self._fetchall(
@@ -636,7 +697,7 @@ class MemoryStore:
         return [int(r["user_id"]) for r in rows]
 
     def add_admin(self, user_id: int, added_by: int) -> None:
-        """Persist a dynamically added admin ID and update write-through cache."""
+        """Persist a dynamically added admin ID and atomically swap lock-free cache."""
         self._exec(
             """
             INSERT INTO admins (user_id, added_by, created_at)
@@ -646,39 +707,28 @@ class MemoryStore:
             (user_id, added_by, _utc_now()),
         )
         with self._lock:
-            if self._admins_cache is not None:
-                self._admins_cache.add(user_id)
+            self._admins_cache = self._admins_cache | {user_id}
 
     def remove_admin(self, user_id: int) -> bool:
-        """Remove a dynamically added admin ID and update cache, returning True if existed."""
+        """Remove a dynamically added admin ID and atomically swap cache, returning True if existed."""
         existing = self._fetchone("SELECT user_id FROM admins WHERE user_id = ?", (user_id,))
         if existing is None:
             return False
         self._exec("DELETE FROM admins WHERE user_id = ?", (user_id,))
         with self._lock:
-            if self._admins_cache is not None:
-                self._admins_cache.discard(user_id)
+            self._admins_cache = self._admins_cache - {user_id}
         return True
 
     def get_db_admins(self) -> set[int]:
-        """Return all dynamically added admin IDs using in-memory write-through cache."""
-        with self._lock:
-            if self._admins_cache is not None:
-                return set(self._admins_cache)
-            rows = self._fetchall("SELECT user_id FROM admins ORDER BY created_at ASC")
-            self._admins_cache = {int(r["user_id"]) for r in rows}
-            return set(self._admins_cache)
+        """Return all dynamically added admin IDs from lock-free preloaded cache."""
+        return set(self._admins_cache)
 
     def get_setting(self, key: str, default: str = "") -> str:
-        """Fetch a persisted bot setting value using in-memory write-through cache."""
-        with self._lock:
-            if self._settings_cache is None:
-                rows = self._fetchall("SELECT key, value FROM bot_settings")
-                self._settings_cache = {str(r["key"]): str(r["value"]) for r in rows}
-            return self._settings_cache.get(key, default)
+        """Fetch a persisted bot setting value from lock-free preloaded cache."""
+        return self._settings_cache.get(key, default)
 
     def set_setting(self, key: str, value: str) -> None:
-        """Upsert a persisted bot setting value and update write-through cache."""
+        """Upsert a persisted bot setting value and atomically swap lock-free cache."""
         self._exec(
             """
             INSERT INTO bot_settings (key, value)
@@ -688,9 +738,9 @@ class MemoryStore:
             (key, value),
         )
         with self._lock:
-            if self._settings_cache is None:
-                self._settings_cache = {}
-            self._settings_cache[key] = value
+            updated = dict(self._settings_cache)
+            updated[key] = value
+            self._settings_cache = updated
 
     def get_cached_voice(self, voice_hash: str) -> str | None:
         """Look up a previously sent Telegram voice.file_id by synthesis hash."""

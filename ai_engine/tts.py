@@ -8,6 +8,7 @@ import logging
 import re
 import shutil
 import subprocess
+import threading
 import time
 from typing import Any
 
@@ -63,9 +64,15 @@ _TASHKENT_WHOLE_SWAPS: list[tuple[re.Pattern[str], Any]] = [
     (re.compile(r"\baytib yubor\b", re.IGNORECASE), _case_repl("etvor")),
     (re.compile(r"\btashlab yubor\b", re.IGNORECASE), _case_repl("tashavor")),
     (re.compile(r"\bqilib yubor\b", re.IGNORECASE), _case_repl("qivor")),
+    (re.compile(r"\bqilar\s+anding\b", re.IGNORECASE), _case_repl("qilarding")),
+    (re.compile(r"\bqilar\s+eding\b", re.IGNORECASE), _case_repl("qilarding")),
     (re.compile(r"\bbir zumda\b", re.IGNORECASE), _case_repl("darrov")),
     (re.compile(r"\bqistayverma\b", re.IGNORECASE), _case_repl("shoshiltiruvirma")),
     (re.compile(r"\bolib kel\b", re.IGNORECASE), _case_repl("obke")),
+    (re.compile(r"\bbo'lib\b", re.IGNORECASE), _case_repl("bo'p")),
+    (re.compile(r"\bqilib\b", re.IGNORECASE), _case_repl("qip")),
+    (re.compile(r"\bkelib\b", re.IGNORECASE), _case_repl("kep")),
+    (re.compile(r"\bolib\b", re.IGNORECASE), _case_repl("op")),
     (re.compile(r"\btashlayman\b", re.IGNORECASE), _case_repl("tashiman")),
     (re.compile(r"\bqilyapsan\b", re.IGNORECASE), _case_repl("qivossan")),
     (re.compile(r"\bqilyapman\b", re.IGNORECASE), _case_repl("qivomman")),
@@ -89,7 +96,15 @@ _TASHKENT_WHOLE_SWAPS: list[tuple[re.Pattern[str], Any]] = [
     (re.compile(r"\bhozir\b", re.IGNORECASE), _case_repl("hozi")),
 ]
 
-_TASHKENT_SUFFIX_SWAPS: list[tuple[re.Pattern[str], str]] = [
+_TASHKENT_SUFFIX_SWAPS: list[tuple[re.Pattern[str], Any]] = [
+    (re.compile(r"([a-zA-Z'ʻ]{2,})gan edim\b", re.IGNORECASE), r"\1uvdim"),
+    (re.compile(r"([a-zA-Z'ʻ]{2,})gan eding\b", re.IGNORECASE), r"\1uvding"),
+    (re.compile(r"\b(bo'l|qil|kel)mayman\b", re.IGNORECASE), lambda m: m.group(1)[:-1] + "miman"),
+    (re.compile(r"\b(bo'l|qil|kel)maysan(mi|)\b", re.IGNORECASE), lambda m: m.group(1)[:-1] + "misan" + m.group(2)),
+    (re.compile(r"\b(bo'l|qil|kel)maydi(-ku|-da|-yu|)\b", re.IGNORECASE), lambda m: m.group(1)[:-1] + "midi" + m.group(2)),
+    (re.compile(r"([a-zA-Z'ʻ]{2,})mayman\b", re.IGNORECASE), r"\1miman"),
+    (re.compile(r"([a-zA-Z'ʻ]{2,})maysan(mi|)\b", re.IGNORECASE), r"\1misan\2"),
+    (re.compile(r"([a-zA-Z'ʻ]{2,})maydi(-ku|-da|-yu|)\b", re.IGNORECASE), r"\1midi\2"),
     (re.compile(r"([a-zA-Z'ʻ]{2,})larni\b", re.IGNORECASE), r"\1lani"),
     (re.compile(r"([a-zA-Z'ʻ]{2,})lardan\b", re.IGNORECASE), r"\1ladan"),
     (re.compile(r"([a-zA-Z'ʻ]{2,})larga\b", re.IGNORECASE), r"\1laga"),
@@ -204,11 +219,20 @@ MOOD_VOCAL_DIRECTIONS: dict[str, str] = {
     "annoyed": "Cool, dry, slightly unimpressed pout — ZERO smile, shorter pauses, crisp matter-of-fact tone",
 }
 
-# Telephone-acoustics DSP chain: natural smartphone mic warmth without metallic 3kHz boost or dynaudnorm
+MOOD_PROSODY_PROFILES: dict[str, str] = {
+    "playful": "Speak at ~1.08x brisk natural pace with a light spontaneous smile and gentle rising pitch on teasing questions.",
+    "warm": "Speak at ~0.93x calm unhurried pace in a soft chest register with warm empathy and gentle downward endings — ZERO announcer energy.",
+    "flirty": "Speak at ~0.90x close-mic intimate softness with relaxed, slightly breathy low-volume sentence endings.",
+    "confident": "Speak at ~1.04x crisp, grounded pace with bright natural conviction and clear articulation.",
+    "battle": "Speak at ~1.10x energetic, focused pace with crisp spontaneous urgency.",
+    "annoyed": "Speak at ~0.96x cool, dry pouting pace with ZERO smile, clipped ends, and brief crisp pauses.",
+}
+
+# Telephone-acoustics DSP chain: gentle smartphone mic warmth without metallic boost or over-compression
 _MIC_FILTER_CHAIN = (
     "highpass=f=80,lowpass=f=8200,"
     "equalizer=f=210:width_type=o:width=1.2:g=1.0,"
-    "acompressor=threshold=-15dB:ratio=1.7:attack=25:release=250:makeup=1.2dB,"
+    "acompressor=threshold=-16dB:ratio=1.35:attack=25:release=250:makeup=1.0dB,"
     "alimiter=limit=0.93"
 )
 
@@ -226,6 +250,7 @@ def _resolve_ffmpeg_bin() -> str | None:
 
 
 _FFMPEG_BIN: str | None = _resolve_ffmpeg_bin()
+_FFMPEG_LOCK = threading.Lock()
 
 
 def to_tashkent_spoken(text: str) -> str:
@@ -380,40 +405,41 @@ def _pcm_to_ogg_opus(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes | None
         return None
 
     try:
-        proc = subprocess.run(
-            [
-                ffmpeg_bin,
-                "-y",
-                "-f",
-                "s16le",
-                "-ar",
-                str(sample_rate),
-                "-ac",
-                "1",
-                "-i",
-                "pipe:0",
-                "-af",
-                _MIC_FILTER_CHAIN,
-                "-c:a",
-                "libopus",
-                "-b:a",
-                "32k",
-                "-vbr",
-                "on",
-                "-compression_level",
-                "3",
-                "-application",
-                "audio",
-                "-threads",
-                "1",
-                "-f",
-                "ogg",
-                "pipe:1",
-            ],
-            input=pcm_bytes,
-            capture_output=True,
-            timeout=15,
-        )
+        with _FFMPEG_LOCK:
+            proc = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-f",
+                    "s16le",
+                    "-ar",
+                    str(sample_rate),
+                    "-ac",
+                    "1",
+                    "-i",
+                    "pipe:0",
+                    "-af",
+                    _MIC_FILTER_CHAIN,
+                    "-c:a",
+                    "libopus",
+                    "-b:a",
+                    "28k",
+                    "-vbr",
+                    "on",
+                    "-compression_level",
+                    "3",
+                    "-application",
+                    "voip",
+                    "-threads",
+                    "1",
+                    "-f",
+                    "ogg",
+                    "pipe:1",
+                ],
+                input=pcm_bytes,
+                capture_output=True,
+                timeout=15,
+            )
         if proc.returncode == 0 and proc.stdout.startswith(b"OggS"):
             return proc.stdout
         logger.warning(
@@ -439,36 +465,37 @@ def _audio_bytes_to_ogg_opus(audio_bytes: bytes) -> bytes | None:
         return None
 
     try:
-        proc = subprocess.run(
-            [
-                ffmpeg_bin,
-                "-y",
-                "-i",
-                "pipe:0",
-                "-ac",
-                "1",
-                "-af",
-                _MIC_FILTER_CHAIN,
-                "-c:a",
-                "libopus",
-                "-b:a",
-                "32k",
-                "-vbr",
-                "on",
-                "-compression_level",
-                "3",
-                "-application",
-                "audio",
-                "-threads",
-                "1",
-                "-f",
-                "ogg",
-                "pipe:1",
-            ],
-            input=audio_bytes,
-            capture_output=True,
-            timeout=15,
-        )
+        with _FFMPEG_LOCK:
+            proc = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-i",
+                    "pipe:0",
+                    "-ac",
+                    "1",
+                    "-af",
+                    _MIC_FILTER_CHAIN,
+                    "-c:a",
+                    "libopus",
+                    "-b:a",
+                    "28k",
+                    "-vbr",
+                    "on",
+                    "-compression_level",
+                    "3",
+                    "-application",
+                    "voip",
+                    "-threads",
+                    "1",
+                    "-f",
+                    "ogg",
+                    "pipe:1",
+                ],
+                input=audio_bytes,
+                capture_output=True,
+                timeout=15,
+            )
         if proc.returncode == 0 and proc.stdout.startswith(b"OggS"):
             return proc.stdout
         logger.warning(
@@ -715,22 +742,46 @@ class FishAudioTTS:
             return None
 
 
+def _normalize_tts_keys(api_key: str | list[str] | tuple[str, ...]) -> list[str]:
+    if isinstance(api_key, (list, tuple)):
+        raw = [str(k).strip() for k in api_key]
+    else:
+        raw = [part.strip() for part in str(api_key).split(",")]
+    out: list[str] = []
+    for k in raw:
+        if k and k not in out:
+            out.append(k)
+    return out
+
+
 class GeminiTTS:
-    """Persistent HTTP/2 Google Gemini 2.5 Flash TTS with Circuit Breaker & Anti-Acting Phone Voice."""
+    """Persistent HTTP/2 Google Gemini 2.5 Flash TTS with Multi-Key Pool, Per-Key Cooldown & Mood Prosody."""
 
     def __init__(
         self,
-        api_key: str,
+        api_key: str | list[str] | tuple[str, ...],
         default_voice: str = "Aoede",
     ) -> None:
-        self.api_key = api_key.strip()
+        self.api_keys: list[str] = _normalize_tts_keys(api_key)
+        self.api_key: str = self.api_keys[0] if self.api_keys else ""
         self.default_voice = default_voice.strip() or "Aoede"
-        self._cooldown_until: float = 0.0
+        self._key_cooldown_until: dict[int, float] = {}
+        self._key_cursor: int = 0
         self._client = httpx.Client(
             http2=True,
             timeout=httpx.Timeout(connect=3.5, read=10.0, write=5.0, pool=3.5),
             limits=httpx.Limits(keepalive_expiry=20.0),
         )
+
+    def _ordered_healthy_key_indices(self) -> list[int]:
+        if not self.api_keys:
+            return []
+        n = len(self.api_keys)
+        now = time.monotonic()
+        start = self._key_cursor % n
+        rotated = [(start + offset) % n for offset in range(n)]
+        self._key_cursor = (start + 1) % n
+        return [idx for idx in rotated if self._key_cooldown_until.get(idx, 0.0) <= now]
 
     def close(self) -> None:
         """Close the persistent HTTP client."""
@@ -745,7 +796,7 @@ class GeminiTTS:
         energy_note: str = "",
         tension: float = 0.0,
     ) -> str:
-        """Build dynamic Real-Human Director's Notes with Turkic ı & man-ga/san-ga Gemini phonetics."""
+        """Build dynamic Real-Human Director's Notes with Mood-Specific Prosody & Uzbek phonetics."""
         transcript = _clean_uzbek_latin_for_speech(text)
         transcript = _apply_gemini_uzbek_phonetics(transcript)
         transcript = (
@@ -757,7 +808,7 @@ class GeminiTTS:
         if len(transcript) > 240:
             transcript = transcript[:240].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
 
-        mood_dir = MOOD_VOCAL_DIRECTIONS.get(mood, MOOD_VOCAL_DIRECTIONS["playful"])
+        mood_dir = MOOD_PROSODY_PROFILES.get(mood, MOOD_PROSODY_PROFILES["playful"])
         extra_dyn = []
         if tension >= 0.35:
             extra_dyn.append("subtle hurt or pouting edge")
@@ -772,8 +823,7 @@ class GeminiTTS:
             "## THE SCENE\n"
             f"Real-life spontaneous voice message on a smartphone for {target_name}. Natural human energy that reacts to the actual meaning of each sentence.\n\n"
             "### DIRECTOR'S NOTES\n"
-            "- Real Human Dynamics (NOT Monotone, NOT Cartoon): Speak like a real person whose energy shifts naturally BETWEEN sentences! Deliver exclamations and teasing questions (\"?!\") with lively, quick, smiling spontaneity (~1.12x pace), pause briefly at \"...\", and then soften naturally into a warmer, closer, relaxed tone on intimate or concluding statements.\n"
-            f"- Match the Mood: \"{mood_dir}{dyn_suffix}\"\n"
+            f"- Real Human Dynamics & Prosody: {mood_dir}{dyn_suffix} Let energy shift naturally BETWEEN phrases (brief breath at '—' or '...', never stiff announcer stops).\n"
             "- Authentic Uzbek Phonetics: Syllable-timed Tashkent Uzbek rhythm. Keep short crisp Uzbek 'i' vowels (never stretch 'asalim' into 'asaliym'). Pronounce hyphenated 'man-ga' and 'san-ga' smoothly as single Uzbek words /mɑnɡɑ/ and /sɑnɡɑ/ with a soft voiced 'g'. Use unaspirated 't', 'p', 'k' and deep uvular 'q' and 'gʻ'.\n\n"
             "#### TRANSCRIPT\n"
             f"{transcript}"
@@ -790,10 +840,11 @@ class GeminiTTS:
         tension: float = 0.0,
     ) -> bytes | None:
         """Synthesize colloquial Uzbek speech via Gemini 2.5 Flash TTS as OGG Opus bytes."""
-        if not self.api_key:
+        if not self.api_keys:
             return None
-        if time.monotonic() < self._cooldown_until:
-            logger.info("GeminiTTS in cooldown; skipping directly to fallback")
+        healthy_indices = self._ordered_healthy_key_indices()
+        if not healthy_indices:
+            logger.info("GeminiTTS all keys in cooldown; skipping directly to fallback")
             return None
 
         stripped = _clean_uzbek_latin_for_speech(text)
@@ -803,10 +854,6 @@ class GeminiTTS:
         vname = (voice_name or self.default_voice).strip() or self.default_voice
         prompt = self._prepare_prompt(
             text, mood, is_owner, target_name=target_name, energy_note=energy_note, tension=tension
-        )
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"gemini-2.5-flash-preview-tts:generateContent?key={self.api_key}"
         )
         payload = {
             "contents": [{"parts": [{"text": prompt}]}],
@@ -821,27 +868,32 @@ class GeminiTTS:
         }
 
         data: dict[str, Any] | None = None
-        for attempt in range(2):
+        for key_idx in healthy_indices:
+            key_val = self.api_keys[key_idx]
+            url = (
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                f"gemini-2.5-flash-preview-tts:generateContent?key={key_val}"
+            )
             try:
                 resp = self._client.post(url, json=payload)
                 if resp.status_code == 200:
                     data = resp.json()
                     break
-                logger.warning("GeminiTTS HTTP %s: %s", resp.status_code, resp.text[:200])
-                if resp.status_code == 429:
-                    self._cooldown_until = time.monotonic() + 300.0
-                    return None
-                if resp.status_code in (500, 502, 503, 504) and attempt == 0:
-                    time.sleep(0.4)
+                logger.warning("GeminiTTS HTTP %s (key#%d): %s", resp.status_code, key_idx, resp.text[:200])
+                if resp.status_code in (429, 403):
+                    self._key_cooldown_until[key_idx] = time.monotonic() + 45.0
+                    continue
+                if resp.status_code in (500, 502, 503, 504):
+                    time.sleep(0.25)
                     continue
                 return None
             except httpx.TimeoutException as err:
-                logger.warning("GeminiTTS timed out (%s); cooling down 300s", err)
-                self._cooldown_until = time.monotonic() + 300.0
-                return None
+                logger.warning("GeminiTTS timed out (key#%d, %s); cooling key 45s", key_idx, err)
+                self._key_cooldown_until[key_idx] = time.monotonic() + 45.0
+                continue
             except (httpx.HTTPError, ValueError) as err:
-                logger.warning("GeminiTTS failed: %s", err)
-                return None
+                logger.warning("GeminiTTS failed (key#%d): %s", key_idx, err)
+                continue
 
         if data is None:
             return None

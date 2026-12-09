@@ -101,22 +101,54 @@ class ProactiveEngine:
 
         await self.bot.send_message(chat_id=user_id, text=result.text)
 
-    async def check_and_send_once(self) -> int:
-        """Run one proactive check cycle (returns number of messages sent)."""
-        if not self._is_enabled():
+    async def _check_reminders_unlocked(self, now_iso: str, voice_mode: str) -> int:
+        due_reminders = await asyncio.to_thread(self.engine.memory.get_due_reminders, now_iso, 5)
+        sent = 0
+        for item in due_reminders:
+            uid = int(item["user_id"])
+            if not self.engine.is_admin(uid):
+                continue
+            target_chat = int(item.get("chat_id") or 0) or uid
+            res = await asyncio.to_thread(
+                self.engine.generate_reminder_message,
+                uid,
+                str(item["reminder_text"]),
+                voice_mode,
+            )
+            try:
+                await self._deliver(target_chat, res)
+                await asyncio.to_thread(self.engine.memory.mark_reminder_done, int(item["id"]))
+                sent += 1
+            except Exception as err:
+                logger.warning("Explicit reminder send failed for %s: %s", uid, err)
+        return sent
+
+    async def check_reminders_once(self) -> int:
+        """Check and deliver due exact-time explicit reminders (bypasses quiet hours & streak)."""
+        if self._lock.locked():
             return 0
+        async with self._lock:
+            now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            voice_mode = self.engine.get_setting("voice_mode", self.cfg.voice_mode)
+            return await self._check_reminders_unlocked(now_iso, voice_mode)
+
+    async def check_and_send_once(self) -> int:
+        """Run reminders and proactive check-in cycle (returns number of messages sent)."""
         if self._lock.locked():
             return 0
 
         async with self._lock:
             now_utc = datetime.now(timezone.utc)
-            local_dt = now_utc.astimezone(self._tz)
-            if self._is_quiet_hours(local_dt):
-                return 0
-
             now_iso = now_utc.isoformat(timespec="seconds")
             voice_mode = self.engine.get_setting("voice_mode", self.cfg.voice_mode)
-            sent_count = 0
+            sent_count = await self._check_reminders_unlocked(now_iso, voice_mode)
+
+            if not self._is_enabled():
+                return sent_count
+
+            local_dt = now_utc.astimezone(self._tz)
+            if self._is_quiet_hours(local_dt):
+                return sent_count
 
             # 1. Due episodic follow-ups
             due_items = await asyncio.to_thread(self.engine.memory.get_due_followups, now_iso, 3)
@@ -175,10 +207,17 @@ class ProactiveEngine:
             return sent_count
 
     async def run_loop(self, interval_seconds: int = 300) -> None:
-        """Background 5-minute periodic proactive check loop."""
+        """Background 30s reminder loop + periodic proactive check loop."""
+        tick_seconds = 30
+        proactive_every_ticks = max(1, interval_seconds // tick_seconds)
+        ticks = 0
         while True:
-            await asyncio.sleep(interval_seconds)
+            await asyncio.sleep(tick_seconds)
+            ticks += 1
             try:
-                await self.check_and_send_once()
+                if ticks % proactive_every_ticks == 0:
+                    await self.check_and_send_once()
+                else:
+                    await self.check_reminders_once()
             except Exception as err:
                 logger.warning("Proactive loop error: %s", err)

@@ -230,7 +230,8 @@ async def main() -> None:
         timezone=cfg.timezone,
         gemini_api_keys=cfg.gemini_api_keys,
     )
-    gemini_tts = GeminiTTS(cfg.gemini_api_key, cfg.gemini_tts_voice) if cfg.gemini_api_key else None
+    tts_keys = cfg.gemini_api_keys or ([cfg.gemini_api_key] if cfg.gemini_api_key else [])
+    gemini_tts = GeminiTTS(tts_keys, cfg.gemini_tts_voice) if tts_keys else None
     eleven_tts = (
         ElevenLabsTTS(cfg.elevenlabs_api_key, cfg.elevenlabs_voice_id, cfg.elevenlabs_model)
         if cfg.elevenlabs_api_key
@@ -1324,6 +1325,7 @@ async def main() -> None:
             webhook_handler = SimpleRequestHandler(
                 dispatcher=dp,
                 bot=bot,
+                handle_in_background=True,
                 secret_token=cfg.webhook_secret or None,
             )
             webhook_handler.register(app, path="/webhook")

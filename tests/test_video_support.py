@@ -12,6 +12,8 @@ import httpx
 
 from ai_engine import JishukaEngine
 from ai_engine.gemini_client import GeminiClient, build_system_prompt, parse_dual_reply
+from ai_engine.guard import dedupe_opener, sanitize_uzbek_reply
+from ai_engine.tts import GeminiTTS, to_tashkent_spoken
 
 
 def _mock_response(status_code: int, json_data: dict | None = None, headers: dict | None = None) -> MagicMock:
@@ -190,6 +192,86 @@ class VideoSupportTests(unittest.TestCase):
         self.assertIn("💔", prompt)
         self.assertIn("[sticker:love]", prompt)
         self.assertIn("3-5 xabarda bir marta", prompt)
+
+    def test_reply_quality_guard_and_tashkent_v2(self) -> None:
+        # Morphological glitch cleanup + leaked control tag stripping
+        raw = "Nima qilar anding? [mood:warm] <user_vibe>tone=tired</user_vibe> Yaxshisanmi?"
+        cleaned = sanitize_uzbek_reply(raw)
+        self.assertEqual(cleaned, "Nima qilarding? Yaxshisanmi?")
+
+        # Opener deduplication across last 2 bot replies
+        deduped = dedupe_opener(
+            "Voooy, bugun boshqacha ko'rinasan-u!",
+            ["Voy, shunaqami?", "Ha mayli"],
+        )
+        self.assertEqual(deduped, "Bugun boshqacha ko'rinasan-u!")
+        # Unrepeated opener stays intact
+        kept = dedupe_opener("Rostanmi, bugun boshqachasan!", ["Voy, shunaqami?"])
+        self.assertEqual(kept, "Rostanmi, bugun boshqachasan!")
+
+        # Toshkent spoken morphology v2
+        spoken = to_tashkent_spoken("Nima qilar anding? Hammasini hal qilib bo'lmaydi-ku, men qilmayman.")
+        self.assertIn("qilarding", spoken)
+        self.assertIn("hal qip", spoken)
+        self.assertIn("bo'midi-ku", spoken)
+        self.assertIn("qimiman", spoken)
+
+    def test_gemini_tts_multi_key_rotation_on_429(self) -> None:
+        import base64
+        from unittest.mock import patch
+
+        gtts = GeminiTTS(["key-1", "key-2"], default_voice="Aoede")
+        mock_http = MagicMock()
+        fake_pcm_b64 = base64.b64encode(b"\x00\x01" * 100).decode("ascii")
+
+        def fake_post(url: str, **kwargs):
+            if "key=key-1" in url:
+                return _mock_response(429, {})
+            return _mock_response(
+                200,
+                {"candidates": [{"content": {"parts": [{"inlineData": {"data": fake_pcm_b64}}]}}]},
+            )
+
+        mock_http.post.side_effect = fake_post
+        gtts._client.close()
+        gtts._client = mock_http
+        with patch("ai_engine.tts._pcm_to_ogg_opus", return_value=b"OggS_fake_opus"):
+            audio = gtts.synthesize("Salom, qalesan?", mood="warm")
+        self.assertEqual(audio, b"OggS_fake_opus")
+        self.assertEqual(mock_http.post.call_count, 2)
+
+    def test_remind_and_user_vibe_parsing_and_persistence(self) -> None:
+        raw = (
+            "[mood:warm] Xo'p, 20 daqiqadan keyin eslataman! "
+            "<voice>Xo'p — yigirma daqiqadan keyin o'zim eslatib yuboraman.</voice>"
+            "<remind at=\"+20m\">Choyni o'chirish</remind>"
+            "<user_vibe>energy=low, tone=tired, env=quiet</user_vibe>"
+        )
+        parsed = parse_dual_reply(raw)
+        self.assertEqual(parsed["reminders"], [("+20m", "Choyni o'chirish")])
+        self.assertEqual(parsed["user_vibe"], "energy=low, tone=tired, env=quiet")
+        self.assertNotIn("<remind", parsed["text"])
+        self.assertNotIn("<user_vibe", parsed["text"])
+        self.assertNotIn("<remind", parsed["voice_script"])
+
+        # Stub Gemini returning <remind> in engine.reply_rich persists reminder
+        eng = JishukaEngine(self.db_path, owner_ids={8822727448})
+        try:
+            stub = MagicMock()
+            stub.model = "gemini-2.5-flash"
+            stub.generate_reply.return_value = (
+                "[mood:warm] Hozi yozib qo'ydim! "
+                '<remind at="+1s">Dori ichish</remind>'
+            )
+            eng.gemini = stub
+            eng.reply_rich(8822727448, "Zeno", "1 sekunddan keyin dori ichishni eslat", chat_id=8822727448)
+            due = eng.memory.get_due_reminders("2099-01-01T00:00:00+00:00", limit=5)
+            self.assertEqual(len(due), 1)
+            self.assertEqual(due[0]["reminder_text"], "Dori ichish")
+            eng.memory.mark_reminder_done(int(due[0]["id"]))
+            self.assertEqual(eng.memory.get_due_reminders("2099-01-01T00:00:00+00:00", limit=5), [])
+        finally:
+            eng.close()
 
 
 if __name__ == "__main__":

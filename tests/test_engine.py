@@ -123,7 +123,7 @@ class JishukaEngineTests(unittest.TestCase):
 
     def test_gemini_fallback_on_error(self) -> None:
         class FailingGemini:
-            model = "gemini-3.5-flash-lite"
+            model = "gemini-2.5-flash"
 
             def generate_reply(self, system_prompt: str, history: list[dict], user_text: str) -> None:
                 return None
@@ -131,10 +131,12 @@ class JishukaEngineTests(unittest.TestCase):
         hybrid = JishukaEngine(os.path.join(self.tmp_dir, "gemini_fail.db"))
         try:
             hybrid.gemini = FailingGemini()  # type: ignore[assignment]
-            reply = hybrid.reply(9, "Tester", "salom")
-            self.assertTrue(len(reply) > 10)
+            res = hybrid.reply_rich(9, "Tester", "salom", voice_mode="on")
+            self.assertIn("aloqam", res.text.lower())
+            self.assertFalse(res.send_voice)
+            self.assertNotIn("Braziliya", res.text)
             history = hybrid.memory.get_recent_messages(9, limit=2)
-            self.assertEqual(history[-1]["intent"], "greeting")
+            self.assertEqual(history[-1]["intent"], "gemini_unavailable")
         finally:
             hybrid.close()
 

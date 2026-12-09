@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import logging
 import random
+import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from ai_engine.emotion import circadian_energy, update_emotional_state
 from ai_engine.gemini_client import GeminiClient, build_system_prompt, parse_dual_reply
+from ai_engine.guard import dedupe_opener, sanitize_uzbek_reply
 from ai_engine.knowledge import (
     CONTEXT_HANDLERS,
     FALLBACK_RESPONSES,
@@ -69,6 +72,48 @@ class ReplyResult:
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+_REL_REMIND_RE = re.compile(r"^\+\s*(\d+)\s*([smhd])$", re.IGNORECASE)
+_HHMM_REMIND_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+
+
+def _parse_remind_at(at_spec: str, tz_name: str = "Asia/Tashkent") -> str | None:
+    """Parse relative (+20m, +2h) or local clock/ISO timestamps into UTC ISO string."""
+    raw = (at_spec or "").strip()
+    if not raw:
+        return None
+    try:
+        tz: Any = ZoneInfo(tz_name)
+    except Exception:
+        tz = timezone.utc
+
+    now_utc = datetime.now(timezone.utc)
+    m_rel = _REL_REMIND_RE.match(raw)
+    if m_rel:
+        amount = max(1, int(m_rel.group(1)))
+        unit = m_rel.group(2).lower()
+        mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+        return (now_utc + timedelta(seconds=amount * mult)).isoformat(timespec="seconds")
+
+    m_hhmm = _HHMM_REMIND_RE.match(raw)
+    if m_hhmm:
+        hour, minute = int(m_hhmm.group(1)), int(m_hhmm.group(2))
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            local_now = now_utc.astimezone(tz)
+            target_local = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if target_local <= local_now:
+                target_local = target_local + timedelta(days=1)
+            return target_local.astimezone(timezone.utc).isoformat(timespec="seconds")
+        return None
+
+    try:
+        parsed_dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed_dt.tzinfo is None:
+            parsed_dt = parsed_dt.replace(tzinfo=tz)
+        return parsed_dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+    except ValueError:
+        return None
 
 
 class JishukaEngine:
@@ -397,11 +442,22 @@ class JishukaEngine:
                 parsed = parse_dual_reply(gemini_reply)
                 ai_mood = parsed["mood"]
                 final_mood = ai_mood if (ai_mood and ai_mood in MOODS) else new_mood
-                visible_text = str(parsed["text"])
-                voice_script = str(parsed["voice_script"])
+                recent_bot = self.memory.get_recent_bot_responses(user_id, limit=5)
+                visible_text = dedupe_opener(sanitize_uzbek_reply(str(parsed["text"])), recent_bot)
+                voice_script = sanitize_uzbek_reply(str(parsed["voice_script"]))
                 reaction = parsed["reaction"]
                 sticker_tag = parsed["sticker_tag"]
-                bubbles = list(parsed["bubbles"])
+                cleaned_bubbles = [
+                    sanitize_uzbek_reply(b) for b in parsed["bubbles"] if sanitize_uzbek_reply(b)
+                ]
+                if cleaned_bubbles:
+                    cleaned_bubbles[0] = dedupe_opener(cleaned_bubbles[0], recent_bot)
+                bubbles = cleaned_bubbles if cleaned_bubbles else ([visible_text] if visible_text else [])
+
+                for at_spec, rem_text in parsed.get("reminders") or []:
+                    remind_iso = _parse_remind_at(at_spec, self.timezone)
+                    if remind_iso:
+                        self.memory.add_reminder(user_id, chat_id, rem_text, remind_iso)
 
                 self.memory.update_user(
                     user_id,
@@ -430,6 +486,29 @@ class JishukaEngine:
                     user_name=display_name,
                     message_count=next_count,
                 )
+
+            # Gemini active mode: do NOT fall back to unrelated TF-IDF templates on transient API failure
+            unavail_text = "Voy, aloqam bir zum qotib qoldi — yana bitta yozvorchi? 😅"
+            self.memory.update_user(
+                user_id,
+                pending_context=None,
+                message_count=next_count,
+                last_user_msg_at=now_iso,
+                proactive_streak=0,
+            )
+            self.memory.add_message(user_id, "user", text, "gemini_unavailable", chat_id=chat_id)
+            return ReplyResult(
+                text=unavail_text,
+                voice_script=unavail_text,
+                mood=new_mood,
+                send_voice=False,
+                bubbles=[unavail_text],
+                energy_note=energy_note,
+                tension=new_tension,
+                is_owner=is_owner,
+                user_name=display_name,
+                message_count=next_count,
+            )
 
         # 4. Local NLP Fallback Mode
         pending_ctx = user.get("pending_context")
@@ -612,15 +691,23 @@ class JishukaEngine:
             )
 
         if caption.strip():
+            vibe_hint = (
+                " Shuningdek foydalanuvchi ovozidagi ohang, charchoq va muhitni sezib oxiriga "
+                "<user_vibe>energy=low|high, tone=tired|sick|happy|stressed, env=quiet|street|car</user_vibe> qo'sh."
+                if is_audio
+                else ""
+            )
             prompt_text = (
                 f"Foydalanuvchi senga {media_noun} yubordi va izoh qoldirdi: '{caption.strip()}'. "
                 "Shunga Jishuka sifatida aniq va tabiiy javob ber (yo'q narsani to'qib chiqarma!). "
                 "<media_note> ichiga esa ham ko'rgan/eshitgan narsangni, ham ekrandagi yozuvlar, subtitrlar yoki aytilgan aniq iqtiboslarni SO'ZMA-SO'Z (300 belgigacha) yozib qo'y."
+                + vibe_hint
             )
         elif is_audio:
             prompt_text = (
-                "Foydalanuvchi senga ovozli xabar yubordi. Uni diqqat bilan tinglab Jishuka sifatida tabiiy javob ber "
-                "va ovozda aytilgan aniq gap/iqtibosni SO'ZMA-SO'Z (300 belgigacha) <media_note>...</media_note> ichiga yoz."
+                "Foydalanuvchi senga ovozli xabar yubordi. Uni diqqat bilan tinglab (ovozidagi charchoq, kayfiyat va atrofdagi muhitga ham e'tibor berib) "
+                "Jishuka sifatida tabiiy javob ber. Ovozda aytilgan aniq gap/iqtibosni SO'ZMA-SO'Z (300 belgigacha) <media_note>...</media_note> ichiga yoz, "
+                "oxiriga esa <user_vibe>energy=low|high, tone=tired|sick|happy|stressed, env=quiet|street|car</user_vibe> qo'sh."
             )
         elif is_video:
             prompt_text = (
@@ -678,12 +765,23 @@ class JishukaEngine:
             parsed = parse_dual_reply(raw_reply)
             if parsed["mood"] and parsed["mood"] in MOODS:
                 final_mood = parsed["mood"]
-            visible_text = str(parsed["text"])
-            voice_script = str(parsed["voice_script"])
+            user_vibe = str(parsed.get("user_vibe") or "").lower()
+            if user_vibe and any(tok in user_vibe for tok in ("tired", "sick", "stressed")):
+                new_tension = max(0.0, new_tension - 0.15)
+                if final_mood == "annoyed":
+                    final_mood = "warm"
+            visible_text = sanitize_uzbek_reply(str(parsed["text"]))
+            voice_script = sanitize_uzbek_reply(str(parsed["voice_script"]))
             reaction = parsed["reaction"]
             sticker_tag = parsed["sticker_tag"]
-            bubbles = list(parsed["bubbles"])
+            bubbles = [sanitize_uzbek_reply(b) for b in parsed["bubbles"] if sanitize_uzbek_reply(b)]
+            if not bubbles and visible_text:
+                bubbles = [visible_text]
             media_note = parsed["media_note"]
+            for at_spec, rem_text in parsed.get("reminders") or []:
+                remind_iso = _parse_remind_at(at_spec, self.timezone)
+                if remind_iso:
+                    self.memory.add_reminder(user_id, chat_id, rem_text, remind_iso)
         else:
             if is_audio:
                 visible_text = (
@@ -860,6 +958,66 @@ class JishukaEngine:
             voice_script=voice_script,
             mood=final_mood,
             send_voice=self.should_send_voice(visible_text, final_mood, False, voice_mode, False),
+            is_owner=is_owner,
+            user_name=display_name,
+            message_count=int(user.get("message_count", 0)),
+        )
+
+    def generate_reminder_message(
+        self,
+        user_id: int,
+        reminder_text: str,
+        voice_mode: str = "auto",
+    ) -> ReplyResult:
+        """Generate a warm natural reminder message when an exact-time <remind> fires."""
+        ctx = self.memory.get_turn_context(user_id, "", chat_id=user_id, msg_limit=6)
+        user = ctx["user"]
+        facts = ctx["facts"]
+        history = ctx["messages"]
+        is_owner = user_id in self.owner_ids
+        display_name = self._display_name(user, facts)
+        mood = str(user.get("mood", "warm"))
+
+        if self.gemini is not None:
+            mood_label = str(MOODS.get(mood, MOODS["warm"])["label"])
+            system_prompt = build_system_prompt(
+                user_name=display_name,
+                rank=get_rank(int(user.get("affinity", 10))),
+                affinity=int(user.get("affinity", 10)),
+                mood_label=mood_label,
+                facts=facts,
+                is_owner=is_owner,
+                is_group=False,
+                summary=str(user.get("summary") or ""),
+            )
+            instruction = (
+                f"Foydalanuvchi oldin shuni eslatib qo'yishingni so'ragan edi: '{reminder_text}'. "
+                "Endi vaqti bo'ldi! Jishuka sifatida tabiiy, jonli va qisqa qilib eslatib yubor."
+            )
+            raw_reply = self.gemini.generate_reply(system_prompt, history, instruction)
+            if raw_reply:
+                parsed = parse_dual_reply(raw_reply)
+                final_mood = parsed["mood"] if (parsed["mood"] and parsed["mood"] in MOODS) else mood
+                visible_text = sanitize_uzbek_reply(str(parsed["text"]))
+                voice_script = sanitize_uzbek_reply(str(parsed["voice_script"]))
+                self.memory.add_message(user_id, "bot", visible_text, "reminder", chat_id=user_id)
+                return ReplyResult(
+                    text=visible_text,
+                    voice_script=voice_script,
+                    mood=final_mood,
+                    send_voice=self.should_send_voice(visible_text, final_mood, False, voice_mode, False),
+                    is_owner=is_owner,
+                    user_name=display_name,
+                    message_count=int(user.get("message_count", 0)),
+                )
+
+        fallback_text = f"⏰ Hoy {display_name}, eslatma: {reminder_text} — unutib qo'yma!"
+        self.memory.add_message(user_id, "bot", fallback_text, "reminder", chat_id=user_id)
+        return ReplyResult(
+            text=fallback_text,
+            voice_script=fallback_text,
+            mood=mood,
+            send_voice=False,
             is_owner=is_owner,
             user_name=display_name,
             message_count=int(user.get("message_count", 0)),

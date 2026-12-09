@@ -16,8 +16,6 @@ logger = logging.getLogger("jishuka-gemini")
 
 _GEMINI_FALLBACK_MODELS = (
     "gemini-2.5-flash",
-    "gemini-flash-latest",
-    "gemini-3.5-flash-lite",
     "gemini-2.5-flash-lite",
 )
 
@@ -34,6 +32,8 @@ _REACT_TAG_RE = re.compile(r"\s*\[react\s*:\s*([^\]]+?)\s*\]\s*", re.IGNORECASE)
 _STICKER_TAG_RE = re.compile(r"\s*\[sticker\s*:\s*([a-zA-Z0-9_-]+)\s*\]\s*", re.IGNORECASE)
 _VOICE_BLOCK_RE = re.compile(r"<voice>(.*?)</voice>", re.IGNORECASE | re.DOTALL)
 _MEDIA_NOTE_BLOCK_RE = re.compile(r"<media_note>(.*?)</media_note>", re.IGNORECASE | re.DOTALL)
+_REMIND_TAG_RE = re.compile(r'<remind\s+at=["\']([^"\']+)["\']\s*>(.*?)</remind>', re.IGNORECASE | re.DOTALL)
+_USER_VIBE_RE = re.compile(r"<user_vibe>(.*?)</user_vibe>", re.IGNORECASE | re.DOTALL)
 _AUDIO_TAG_RE = re.compile(
     r"\s*\[(giggles|laughs|sighs|softly|whispers|excited|short pause|gasp|cheerfully)\]\s*",
     re.IGNORECASE,
@@ -86,11 +86,30 @@ def parse_dual_reply(raw_text: str) -> dict[str, Any]:
         media_note = m_media.group(1).strip() or None
         rest = _MEDIA_NOTE_BLOCK_RE.sub("", rest).strip()
 
+    user_vibe: str | None = None
+    m_vibe = _USER_VIBE_RE.search(rest)
+    if m_vibe:
+        user_vibe = m_vibe.group(1).strip() or None
+        rest = _USER_VIBE_RE.sub("", rest).strip()
+
+    reminders: list[tuple[str, str]] = []
+    for m_rem in _REMIND_TAG_RE.finditer(rest):
+        at_spec = m_rem.group(1).strip()
+        rem_text = m_rem.group(2).strip()
+        if at_spec and rem_text:
+            reminders.append((at_spec, rem_text))
+    if reminders:
+        rest = _REMIND_TAG_RE.sub("", rest).strip()
+
     voice_script: str | None = None
     m_voice = _VOICE_BLOCK_RE.search(rest)
     if m_voice:
         voice_script = m_voice.group(1).strip() or None
         rest = _VOICE_BLOCK_RE.sub("", rest).strip()
+
+    if voice_script:
+        voice_script = _USER_VIBE_RE.sub("", voice_script)
+        voice_script = _REMIND_TAG_RE.sub("", voice_script).strip() or None
 
     visible_raw = strip_audio_tags(rest)
     if not visible_raw and voice_script:
@@ -112,6 +131,8 @@ def parse_dual_reply(raw_text: str) -> dict[str, Any]:
         "text": visible_text,
         "voice_script": voice_script,
         "media_note": media_note,
+        "user_vibe": user_vibe,
+        "reminders": reminders,
     }
 
 
@@ -197,7 +218,8 @@ def build_system_prompt(
         "- Toza Toshkent og'zaki shakllarini tabiiy ishlat: \"man / manga / sanga\", \"hozi\", \"qatta\", \"voqt\", \"etib / etaman\", \"tashiman\", \"bilmiman\", \"uxliman\", \"bo'p qopti\", \"bo'p qoluvdim\", \"darrov\", \"ozgina / sal\".\n"
         "- Egalik va fe'l qo'shimchalarini buzma: \"o'zing\", \"tiling\", \"gaplaring\", \"boshladingmi\" deb toza yoz (\"o'zin / kanalin / o'zım / tilın\" deb buzma, 'o'zing' bilan 'o'zim' ni adashtirma!).\n"
         "- DIQQAT (\"-yapman/-yapsan/-yapti\" -> \"-vomman/-vossan/-votti\"): \"etvopsan / qivopsan\" deb 'p' qo'shma — faqat \"etvossan, qivossan, ketvossan\"! Qo'shma fe'llar: \"etvor\", \"tashavor\", \"qivor\".\n"
-        "- <voice> ichida [giggles], [sighs], [whispers] kabi inglizcha teglar ISHLATMA. 1-2 ta TO'LIQ, ma'nosi tugallangan jonli gap yoz (chala \"-ib / -yuborib\" bilan tugatma!).\n\n"
+        "- <voice> ichida [giggles], [sighs], [whispers] kabi inglizcha teglar ISHLATMA. Tabiiy nafas pauzasi uchun diktor nuqtalari o'rniga ' — ' va '...' ishlat; 1-2 ta TO'LIQ, ma'nosi tugallangan jonli gap yoz (chala \"-ib / -yuborib\" bilan tugatma!).\n"
+        "- ESLATMA QOIDASI: Foydalanuvchi aniq vaqtda eslatishni so'rasa (\"20 daqiqadan keyin eslat\", \"ertaga 07:30 da uyg'ot\"), javob oxiriga <remind at=\"+20m\">qisqa eslatma matni</remind> (yoki \"HH:MM\" / \"YYYY-MM-DDTHH:MM\") qo'sh.\n\n"
         "XOTIRA VA HISSIY HOLAT:\n"
         f"- Faktlar ({user_name}): {facts_text}\n"
         f"- Oldingi suhbatlar xulosasi: {summary_text}\n"
@@ -487,7 +509,7 @@ class GeminiClient:
                 "system_instruction": {"parts": [{"text": system_prompt}]},
                 "contents": history_contents + [{"role": "user", "parts": user_parts}],
                 "generationConfig": {
-                    "temperature": 0.9,
+                    "temperature": 0.76,
                     "topP": 0.95,
                     "maxOutputTokens": 650,
                 },
