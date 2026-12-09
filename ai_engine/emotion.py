@@ -38,11 +38,11 @@ def update_emotional_state(
         target_valence = -0.85
         target_tension = min(1.0, tension + 0.55)
     elif matched_intent == "apology":
-        target_valence = 0.20
-        target_tension = max(0.0, tension - 0.35)
+        target_valence = 0.35
+        target_tension = 0.0
     elif matched_intent == "flirt" or sentiment == "flirty":
         target_valence = 0.85
-        target_tension = max(0.0, tension - 0.25)
+        target_tension = max(0.0, tension - 0.45)
     elif matched_intent in {"compliment", "thanks"} or sentiment == "positive":
         target_valence = 0.65
         target_tension = max(0.0, tension - 0.20)
@@ -51,10 +51,13 @@ def update_emotional_state(
         target_tension = max(0.0, tension - 0.15)
 
     new_valence = max(-1.0, min(1.0, 0.72 * valence + 0.28 * target_valence))
-    new_tension = max(0.0, min(1.0, 0.72 * tension + 0.28 * target_tension))
+    if matched_intent == "apology":
+        new_tension = max(0.0, min(1.0, 0.50 * tension))
+    else:
+        new_tension = max(0.0, min(1.0, 0.72 * tension + 0.28 * target_tension))
 
     if new_tension >= 0.45:
-        note = "Biroz arazlagan/ranjigan — darrov erib ketma, avval biroz noz va xafalik bilan gapir, faqat erkalasa asta yumsha"
+        note = "Yoqimtoy nozli araz — qo'pol bo'lma, lekin sal o'pkalab, noz bilan gapir; uzr so'rasa yoki erkalasa yumshab bor"
     elif new_tension >= 0.20:
         note = "Yengil o'pkalash/araz qoldig'i bor — biroz sho'x piching bilan gapir"
     elif new_valence >= 0.55:

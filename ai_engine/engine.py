@@ -78,7 +78,7 @@ class JishukaEngine:
         self,
         db_path: str = "data/jishuka.db",
         gemini_api_key: str = "",
-        gemini_model: str = "gemini-3.5-flash-lite",
+        gemini_model: str = "gemini-2.5-flash",
         database_url: str = "",
         owner_ids: set[int] | None = None,
         timezone: str = "Asia/Tashkent",
@@ -334,11 +334,13 @@ class JishukaEngine:
 
         # 3. Hybrid Gemini AI mode
         if self.gemini is not None:
-            new_affinity, new_mood = self._update_emotion_and_affinity(user, sentiment, None)
+            intent_matches = [lbl for lbl, sc in scores if lbl.startswith("intent:") and sc >= INTENT_THRESHOLD]
+            top_intent = intent_matches[0].split(":", 1)[1] if intent_matches else None
+            new_affinity, new_mood = self._update_emotion_and_affinity(user, sentiment, top_intent)
             old_valence = float(user.get("valence") if user.get("valence") is not None else 0.3)
             old_tension = float(user.get("tension") if user.get("tension") is not None else 0.0)
             new_valence, new_tension, emotion_note = update_emotional_state(
-                old_valence, old_tension, sentiment, None
+                old_valence, old_tension, sentiment, top_intent
             )
             _, energy_note = circadian_energy(self.timezone)
 

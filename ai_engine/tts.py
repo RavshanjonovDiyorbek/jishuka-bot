@@ -74,10 +74,6 @@ _TASHKENT_WHOLE_SWAPS: list[tuple[re.Pattern[str], Any]] = [
     (re.compile(r"\bqayerda\b", re.IGNORECASE), _case_repl("qatta")),
     (re.compile(r"\bqayerga\b", re.IGNORECASE), _case_repl("qatga")),
     (re.compile(r"\bqayerdan\b", re.IGNORECASE), _case_repl("qattan")),
-    (re.compile(r"\bcharchoqlaring\b", re.IGNORECASE), _case_repl("charchog'in")),
-    (re.compile(r"\bog'zing\b", re.IGNORECASE), _case_repl("og'zin")),
-    (re.compile(r"\bo'zing\b", re.IGNORECASE), _case_repl("o'zin")),
-    (re.compile(r"\bko'zing\b", re.IGNORECASE), _case_repl("ko'zin")),
     (re.compile(r"\bkeyinroq\b", re.IGNORECASE), _case_repl("keyinro")),
     (re.compile(r"\baytaman\b", re.IGNORECASE), _case_repl("etaman")),
     (re.compile(r"\baytib\b", re.IGNORECASE), _case_repl("etib")),
@@ -98,15 +94,11 @@ _TASHKENT_SUFFIX_SWAPS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"([a-zA-Z'ʻ]{2,})lardan\b", re.IGNORECASE), r"\1ladan"),
     (re.compile(r"([a-zA-Z'ʻ]{2,})larga\b", re.IGNORECASE), r"\1laga"),
     (re.compile(r"([a-zA-Z'ʻ]{2,})larda\b", re.IGNORECASE), r"\1lada"),
-    (re.compile(r"([a-zA-Z'ʻ]{3,})laring\b", re.IGNORECASE), r"\1larin"),
     (re.compile(r"([a-zA-Z'ʻ]{2,})sangiz\b", re.IGNORECASE), r"\1sez"),
-    (re.compile(r"([a-zA-Z'ʻ]{3,})dingmi\b", re.IGNORECASE), r"\1dinmi"),
     (re.compile(r"([a-zA-Z'ʻ]{2,})manki\b", re.IGNORECASE), r"\1man,"),
-    (re.compile(r"([a-zA-Z'ʻ]{3,})sang-chi\b", re.IGNORECASE), r"\1senchi"),
-    (re.compile(r"([a-zA-Z'ʻ]{3,})sang\b", re.IGNORECASE), r"\1sen"),
-    (re.compile(r"([a-zA-Z'ʻ]{2,})vopsan\b", re.IGNORECASE), r"\1vossan"),
+    (re.compile(r"([a-zA-Z'ʻ]{2,})(?:vopsan|vapsan|vassan)(mi|)\b", re.IGNORECASE), r"\1vossan\2"),
     (re.compile(r"([a-zA-Z'ʻ]{2,})yapman\b", re.IGNORECASE), r"\1vomman"),
-    (re.compile(r"([a-zA-Z'ʻ]{2,})yapsan\b", re.IGNORECASE), r"\1vossan"),
+    (re.compile(r"([a-zA-Z'ʻ]{2,})yapsan(mi|)\b", re.IGNORECASE), r"\1vossan\2"),
     (re.compile(r"([a-zA-Z'ʻ]{2,})yapti\b", re.IGNORECASE), r"\1votti"),
 ]
 
@@ -188,9 +180,9 @@ _SINGLE_MAP: dict[str, str] = {
 }
 
 GEMINI_VOICES: list[tuple[str, str]] = [
-    ("Despina", "Xotirjam, tabiiy telefon ovozi"),
-    ("Aoede", "Tiniq va iliq qiz ovozi"),
-    ("Leda", "Mayin va samimiy qiz"),
+    ("Aoede", "Tiniq, xotirjam va tabiiy qiz ovozi"),
+    ("Despina", "Mayin, iliq telefon ovozi"),
+    ("Leda", "Samimiy va erka qiz"),
     ("Kore", "Iliq va ishonchli qiz"),
     ("Zephyr", "Yengil va sho'x qiz"),
 ]
@@ -292,19 +284,11 @@ def _normalize_standard_uzbek_orthography(text: str) -> str:
 _GEMINI_PHONETIC_FIXES: list[tuple[re.Pattern[str], Any]] = [
     (re.compile(r"\bmanga\b", re.IGNORECASE), _case_repl("man-ga")),
     (re.compile(r"\bsanga\b", re.IGNORECASE), _case_repl("san-ga")),
-    (re.compile(r"\basalim([a-z'-]*)\b", re.IGNORECASE), lambda m: ("Asalım" if m.group(0)[0].isupper() else "asalım") + m.group(1)),
-    (re.compile(r"\bjonim([a-z'-]*)\b", re.IGNORECASE), lambda m: ("Jonım" if m.group(0)[0].isupper() else "jonım") + m.group(1)),
-    (re.compile(r"\bo'zim([a-z'-]*)\b", re.IGNORECASE), lambda m: ("O'zım" if m.group(0)[0].isupper() else "o'zım") + m.group(1)),
-    (re.compile(r"\bo'zin([a-z'-]*)\b", re.IGNORECASE), lambda m: ("O'zın" if m.group(0)[0].isupper() else "o'zın") + m.group(1)),
-    (re.compile(r"\btilin([a-z'-]*)\b", re.IGNORECASE), lambda m: ("Tilın" if m.group(0)[0].isupper() else "tilın") + m.group(1)),
-    (re.compile(r"\byoqdi\b", re.IGNORECASE), _case_repl("yoqdı")),
-    (re.compile(r"\bqoldi\b", re.IGNORECASE), _case_repl("qoldı")),
-    (re.compile(r"\bboshladinmi\b", re.IGNORECASE), _case_repl("boshladınmı")),
 ]
 
 
 def _apply_gemini_uzbek_phonetics(text: str) -> str:
-    """Apply Gemini-specific Turkic ı & hyphenated man-ga/san-ga phonetics after standard cleaning."""
+    """Apply safe hyphenation for man-ga/san-ga in Gemini TTS without Turkish ı mutations."""
     out = text
     for pat, repl in _GEMINI_PHONETIC_FIXES:
         out = pat.sub(repl, out)
@@ -737,10 +721,10 @@ class GeminiTTS:
     def __init__(
         self,
         api_key: str,
-        default_voice: str = "Despina",
+        default_voice: str = "Aoede",
     ) -> None:
         self.api_key = api_key.strip()
-        self.default_voice = default_voice.strip() or "Despina"
+        self.default_voice = default_voice.strip() or "Aoede"
         self._cooldown_until: float = 0.0
         self._client = httpx.Client(
             http2=True,
@@ -790,7 +774,7 @@ class GeminiTTS:
             "### DIRECTOR'S NOTES\n"
             "- Real Human Dynamics (NOT Monotone, NOT Cartoon): Speak like a real person whose energy shifts naturally BETWEEN sentences! Deliver exclamations and teasing questions (\"?!\") with lively, quick, smiling spontaneity (~1.12x pace), pause briefly at \"...\", and then soften naturally into a warmer, closer, relaxed tone on intimate or concluding statements.\n"
             f"- Match the Mood: \"{mood_dir}{dyn_suffix}\"\n"
-            "- Authentic Uzbek Phonetics: Syllable-timed Tashkent Uzbek rhythm. Pronounce 'ı' as a short, unrounded central-back Turkic vowel /ɯ/ (NEVER stretch 'asalım' or 'yoqdı' into English 'ee'!). Pronounce hyphenated 'man-ga' and 'san-ga' smoothly as single Uzbek words /mɑnɡɑ/ and /sɑnɡɑ/ with a soft voiced 'g'. Use unaspirated 't', 'p', 'k' and deep uvular 'q' and 'gʻ'.\n\n"
+            "- Authentic Uzbek Phonetics: Syllable-timed Tashkent Uzbek rhythm. Keep short crisp Uzbek 'i' vowels (never stretch 'asalim' into 'asaliym'). Pronounce hyphenated 'man-ga' and 'san-ga' smoothly as single Uzbek words /mɑnɡɑ/ and /sɑnɡɑ/ with a soft voiced 'g'. Use unaspirated 't', 'p', 'k' and deep uvular 'q' and 'gʻ'.\n\n"
             "#### TRANSCRIPT\n"
             f"{transcript}"
         )

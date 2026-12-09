@@ -330,9 +330,8 @@ class JishukaEngineTests(unittest.TestCase):
 
     def test_gemini_tts_anti_acting_and_tashkent_spoken(self) -> None:
         spoken = to_tashkent_spoken(
-            "Men hozir senga xabarlarni qayerda yozishni biroz keyinroq aytaman, boshladingmi? "
-            "Erkalanib beramanki og'zing ochilib qoladi, charchoqlaring bir zumda chiqib ketadi. "
-            "Nimani etvopsan, aytib yubor va tashlab yubor."
+            "Men hozir senga xabarlarni qayerda yozishni biroz keyinroq aytaman, o'xshatvopsanmi? "
+            "Nimani etvopsan, nima bo'vassanmi, bir zumda aytib yubor va tashlab yubor!"
         )
         self.assertIn("Man", spoken)
         self.assertIn("hozi", spoken)
@@ -342,19 +341,21 @@ class JishukaEngineTests(unittest.TestCase):
         self.assertIn("ozgina", spoken)
         self.assertIn("keyinro", spoken)
         self.assertIn("etaman", spoken)
-        self.assertIn("boshladinmi", spoken)
-        self.assertIn("beraman,", spoken)
-        self.assertIn("og'zin", spoken)
-        self.assertIn("charchog'in", spoken)
-        self.assertIn("darrov", spoken)
+        self.assertIn("o'xshatvossanmi", spoken)
         self.assertIn("etvossan", spoken)
+        self.assertIn("bo'vossanmi", spoken)
+        self.assertIn("darrov", spoken)
         self.assertIn("etvor", spoken)
         self.assertIn("tashavor", spoken)
+        # Clean Uzbek forms must NOT be mutated into Turkish/broken -in/-sen forms
+        clean_check = to_tashkent_spoken("O'zing bilasan, gaping zo'r, boshladingmi?")
+        self.assertIn("O'zing", clean_check)
+        self.assertIn("boshladingmi", clean_check)
 
-        gtts = GeminiTTS("fake-key", "Despina")
+        gtts = GeminiTTS("fake-key", "Aoede")
         try:
             prompt = gtts._prepare_prompt(
-                "Oho, yana asalim deb boshladinmi?! Menga rossa yoqdi.",
+                "Rostanmi, bugun tiling shirin bo'p qopti?! Menga rossa yoqdi.",
                 "playful",
                 is_owner=True,
                 target_name="Diyorbek",
@@ -362,10 +363,8 @@ class JishukaEngineTests(unittest.TestCase):
             self.assertIn("# AUDIO PROFILE", prompt)
             self.assertIn("#### TRANSCRIPT", prompt)
             self.assertIn("Real Human Dynamics", prompt)
-            self.assertIn("asalım", prompt)
-            self.assertIn("boshladınmı", prompt)
             self.assertIn("man-ga", prompt.lower())
-            self.assertIn("yoqdı", prompt)
+            self.assertNotIn("ı", prompt)
 
             # ElevenLabs Cyrillic preprocessor must keep standard orthography (no man-ga hyphen or Turkic ı)
             cyr = _prepare_uzbek_for_tts("man-ga asalım yoqdı")
@@ -397,6 +396,12 @@ class JishukaEngineTests(unittest.TestCase):
         e_night, _ = circadian_energy("Asia/Tashkent", night_utc)
         e_day, _ = circadian_energy("Asia/Tashkent", day_utc)
         self.assertLess(e_night, e_day)
+
+        # Apology and flirt must noticeably lower tension
+        _, t_apology, _ = update_emotional_state(v1, 0.8, "neutral", "apology")
+        self.assertLessEqual(t_apology, 0.45)
+        _, t_flirt, _ = update_emotional_state(v1, 0.8, "flirty", "flirt")
+        self.assertLess(t_flirt, 0.7)
 
     def test_voice_cache_shared_lore_and_stickers(self) -> None:
         vhash = make_voice_cache_key("gemini", "Leda", "playful", "Salom")
