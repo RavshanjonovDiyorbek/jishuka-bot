@@ -293,6 +293,8 @@ class GeminiClient:
         self,
         candidate_models: list[str],
         payload: dict[str, Any],
+        timeout: httpx.Timeout | None = None,
+        key_indices: list[int] | None = None,
     ) -> tuple[dict[str, Any] | None, int | None]:
         if not self.api_keys:
             return None, None
@@ -302,15 +304,18 @@ class GeminiClient:
         last_status: int | None = None
 
         for candidate_model in models_to_try:
-            key_indices = self._ordered_key_indices()
-            for key_idx in key_indices:
+            indices_to_try = key_indices if key_indices is not None else self._ordered_key_indices()
+            for key_idx in indices_to_try:
                 key_val = self.api_keys[key_idx]
                 url = (
                     f"https://generativelanguage.googleapis.com/v1beta/models/"
                     f"{candidate_model}:generateContent?key={key_val}"
                 )
                 try:
-                    resp = self._client.post(url, json=payload)
+                    if timeout is not None:
+                        resp = self._client.post(url, json=payload, timeout=timeout)
+                    else:
+                        resp = self._client.post(url, json=payload)
                     last_status = resp.status_code
                     if resp.status_code == 200:
                         return resp.json(), 200
@@ -340,6 +345,94 @@ class GeminiClient:
                     continue
         return None, last_status
 
+    def _upload_file(self, key_val: str, media_bytes: bytes, media_mime: str) -> tuple[str, str] | None:
+        """Upload large media to the Gemini Files API via resumable upload."""
+        start_url = f"https://generativelanguage.googleapis.com/upload/v1beta/files?key={key_val}"
+        start_headers = {
+            "X-Goog-Upload-Protocol": "resumable",
+            "X-Goog-Upload-Command": "start",
+            "X-Goog-Upload-Header-Content-Length": str(len(media_bytes)),
+            "X-Goog-Upload-Header-Content-Type": media_mime,
+            "Content-Type": "application/json",
+        }
+        try:
+            start_resp = self._client.post(
+                start_url,
+                headers=start_headers,
+                json={"file": {"display_name": "jishuka_media"}},
+                timeout=httpx.Timeout(connect=5.0, read=15.0, write=10.0, pool=5.0),
+            )
+            if start_resp.status_code >= 300:
+                logger.warning("Gemini Files start HTTP %s: %s", start_resp.status_code, start_resp.text[:200])
+                return None
+            upload_url = start_resp.headers.get("x-goog-upload-url")
+            if not upload_url:
+                logger.warning("Gemini Files start missing x-goog-upload-url header")
+                return None
+
+            upload_resp = self._client.post(
+                upload_url,
+                headers={
+                    "Content-Length": str(len(media_bytes)),
+                    "X-Goog-Upload-Offset": "0",
+                    "X-Goog-Upload-Command": "upload, finalize",
+                },
+                content=media_bytes,
+                timeout=httpx.Timeout(connect=5.0, read=45.0, write=45.0, pool=5.0),
+            )
+            if upload_resp.status_code >= 300:
+                logger.warning("Gemini Files upload HTTP %s: %s", upload_resp.status_code, upload_resp.text[:200])
+                return None
+            payload = upload_resp.json()
+            file_info = payload.get("file") if isinstance(payload.get("file"), dict) else payload
+            file_uri = str(file_info.get("uri") or "")
+            file_name = str(file_info.get("name") or "")
+            if file_uri and file_name:
+                return file_uri, file_name
+            logger.warning("Gemini Files upload missing uri/name in response")
+            return None
+        except (httpx.HTTPError, ValueError, TypeError, AttributeError) as err:
+            logger.warning("Gemini Files upload failed: %s", err)
+            return None
+
+    def _wait_file_active(self, key_val: str, file_name: str, max_wait_s: float = 35.0) -> bool:
+        """Poll Gemini Files API until uploaded media becomes ACTIVE."""
+        status_url = f"https://generativelanguage.googleapis.com/v1beta/{file_name}?key={key_val}"
+        deadline = time.monotonic() + max_wait_s
+        poll_timeout = httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0)
+        while True:
+            try:
+                resp = self._client.get(status_url, timeout=poll_timeout)
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    file_info = payload.get("file") if isinstance(payload.get("file"), dict) else payload
+                    state = str(file_info.get("state") or "").upper()
+                    if state == "ACTIVE":
+                        return True
+                    if state == "FAILED":
+                        logger.warning("Gemini Files processing FAILED for %s", file_name)
+                        return False
+                elif resp.status_code >= 400 and resp.status_code != 429:
+                    logger.warning("Gemini Files status HTTP %s for %s", resp.status_code, file_name)
+                    return False
+            except (httpx.HTTPError, ValueError, TypeError, AttributeError) as err:
+                logger.warning("Gemini Files status check failed: %s", err)
+
+            if time.monotonic() >= deadline:
+                logger.warning("Gemini Files processing timed out for %s", file_name)
+                return False
+            time.sleep(min(1.5, max(0.0, deadline - time.monotonic())))
+
+    def _delete_file_quiet(self, key_val: str, file_name: str) -> None:
+        """Best-effort deletion of a temporary Gemini Files API upload."""
+        try:
+            self._client.delete(
+                f"https://generativelanguage.googleapis.com/v1beta/{file_name}?key={key_val}",
+                timeout=httpx.Timeout(connect=3.5, read=8.0, write=5.0, pool=3.5),
+            )
+        except Exception:
+            pass
+
     def _post_generate(self, model_name: str, payload: dict[str, Any]) -> dict[str, Any] | None:
         all_candidates = [model_name] + [m for m in _GEMINI_FALLBACK_MODELS if m != model_name]
         data, _ = self._post_generate_with_models(all_candidates, payload)
@@ -358,46 +451,81 @@ class GeminiClient:
         if not self.api_keys:
             return None
 
-        contents: list[dict[str, Any]] = []
+        history_contents: list[dict[str, Any]] = []
         for item in history:
             role = "user" if item.get("role") == "user" else "model"
             text = str(item.get("text", "")).strip()
             if text:
-                contents.append({"role": role, "parts": [{"text": text}]})
+                history_contents.append({"role": role, "parts": [{"text": text}]})
 
-        user_parts: list[dict[str, Any]] = []
-        if media_bytes and media_mime:
-            encoded = base64.b64encode(media_bytes).decode("ascii")
-            user_parts.append({"inline_data": {"mime_type": media_mime, "data": encoded}})
-        if user_text.strip():
-            user_parts.append({"text": user_text.strip()})
-
-        if not user_parts:
+        has_media = bool(media_bytes and media_mime)
+        has_text = bool(user_text.strip())
+        if not has_media and not has_text:
             return None
 
-        contents.append({"role": "user", "parts": user_parts})
-
-        base_payload: dict[str, Any] = {
-            "system_instruction": {"parts": [{"text": system_prompt}]},
-            "contents": contents,
-            "generationConfig": {
-                "temperature": 0.9,
-                "topP": 0.95,
-                "maxOutputTokens": 450,
-            },
-        }
-
+        is_video = bool(media_mime and media_mime.startswith("video/"))
+        is_heavy_media = bool(media_bytes and (is_video or len(media_bytes) > 4 * 1024 * 1024))
+        req_timeout = httpx.Timeout(connect=5.0, read=65.0, write=35.0, pool=5.0) if is_heavy_media else None
         all_candidates = [self.model] + [m for m in _GEMINI_FALLBACK_MODELS if m != self.model]
+
+        def _build_payload(user_parts: list[dict[str, Any]]) -> dict[str, Any]:
+            return {
+                "system_instruction": {"parts": [{"text": system_prompt}]},
+                "contents": history_contents + [{"role": "user", "parts": user_parts}],
+                "generationConfig": {
+                    "temperature": 0.9,
+                    "topP": 0.95,
+                    "maxOutputTokens": 450,
+                },
+            }
+
         data: dict[str, Any] | None = None
-        if use_google_search:
-            grounded_payload = dict(base_payload)
-            grounded_payload["tools"] = [{"google_search": {}}]
-            data, status = self._post_generate_with_models(all_candidates, grounded_payload)
-            if data is None and status == 400:
-                logger.info("Google Search tool rejected (400); retrying without tools")
-                data, _ = self._post_generate_with_models(all_candidates, base_payload)
-        else:
-            data, _ = self._post_generate_with_models(all_candidates, base_payload)
+        use_files_api = bool(media_bytes and media_mime and is_video and len(media_bytes) > 4 * 1024 * 1024)
+        if use_files_api and media_bytes and media_mime:
+            key_indices = self._ordered_key_indices()
+            upload_key_idx = key_indices[0] if key_indices else 0
+            upload_key = self.api_keys[upload_key_idx]
+            uploaded = self._upload_file(upload_key, media_bytes, media_mime)
+            if uploaded:
+                file_uri, file_name = uploaded
+                try:
+                    if self._wait_file_active(upload_key, file_name):
+                        file_parts: list[dict[str, Any]] = [
+                            {"file_data": {"mime_type": media_mime, "file_uri": file_uri}}
+                        ]
+                        if has_text:
+                            file_parts.append({"text": user_text.strip()})
+                        file_payload = _build_payload(file_parts)
+                        data, _ = self._post_generate_with_models(
+                            all_candidates,
+                            file_payload,
+                            timeout=req_timeout,
+                            key_indices=[upload_key_idx],
+                        )
+                finally:
+                    self._delete_file_quiet(upload_key, file_name)
+
+        if data is None and (not use_files_api or (media_bytes is not None and len(media_bytes) <= 10 * 1024 * 1024)):
+            user_parts: list[dict[str, Any]] = []
+            if media_bytes and media_mime:
+                encoded = base64.b64encode(media_bytes).decode("ascii")
+                user_parts.append({"inline_data": {"mime_type": media_mime, "data": encoded}})
+            if has_text:
+                user_parts.append({"text": user_text.strip()})
+            base_payload = _build_payload(user_parts)
+            if use_google_search:
+                grounded_payload = dict(base_payload)
+                grounded_payload["tools"] = [{"google_search": {}}]
+                data, status = self._post_generate_with_models(
+                    all_candidates, grounded_payload, timeout=req_timeout
+                )
+                if data is None and status == 400:
+                    logger.info("Google Search tool rejected (400); retrying without tools")
+                    data, _ = self._post_generate_with_models(
+                        all_candidates, base_payload, timeout=req_timeout
+                    )
+            else:
+                data, _ = self._post_generate_with_models(all_candidates, base_payload, timeout=req_timeout)
 
         if data is None:
             return None

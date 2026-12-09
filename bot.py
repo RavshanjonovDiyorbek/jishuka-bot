@@ -1016,18 +1016,22 @@ async def main() -> None:
                 await typing_task
         await _send_jishuka_reply(message, result, is_group)
 
-    @dp.message(F.video | F.video_note)
+    @dp.message(F.video | F.video_note | F.animation)
     async def handle_video(message: Message) -> None:
         if not await _check_access(message, engine) or not message.from_user:
             return
         if not _should_reply_in_group(message, bot_id, bot_username):
             return
-        media_obj = message.video or message.video_note
+        media_obj = message.video or message.video_note or message.animation
         if media_obj is None:
             return
-        if (media_obj.file_size or 0) > 12 * 1024 * 1024:
-            await message.answer("Video biroz uzun/katta ekan (12 MB gacha video yuborsang ko'ra olaman) 🎬")
+        if (media_obj.file_size or 0) > 20 * 1024 * 1024:
+            await message.answer("Video juda katta ekan (Telegram 20 MB gacha videolarni yuklashga ruxsat beradi) 🎬")
             return
+
+        raw_mime = str(getattr(media_obj, "mime_type", "") or "").lower().strip()
+        allowed_mimes = {"video/mp4", "video/webm", "video/quicktime", "video/x-matroska", "image/gif"}
+        media_mime = raw_mime if raw_mime in allowed_mimes else "video/mp4"
 
         stop_typing = asyncio.Event()
         typing_task = asyncio.create_task(
@@ -1039,13 +1043,18 @@ async def main() -> None:
         caption = (message.caption or "").strip()
         try:
             buf = io.BytesIO()
-            await bot.download(media_obj, destination=buf)
+            try:
+                await bot.download(media_obj, destination=buf)
+            except Exception as err:
+                logger.warning("Video/GIF download failed: %s", err)
+                await message.answer("Voy, videoni Telegramdan yuklab olib bo'lmadi — qayta yuborib ko'r-chi 🎬")
+                return
             result = await asyncio.to_thread(
                 engine.reply_media_rich,
                 message.from_user.id,
                 tg_name,
                 buf.getvalue(),
-                "video/mp4",
+                media_mime,
                 caption,
                 message.chat.id,
                 is_group,

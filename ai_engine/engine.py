@@ -585,11 +585,20 @@ class JishukaEngine:
             new_mood = "playful"
 
         if self.gemini is None:
-            fallback = (
-                "Voy, ovozli xabaringni eshitgim kelgandi, lekin hozir Gemini ulanmagan ekan — matn qilib yozib yubor!"
-                if is_audio
-                else "Rasm yuboribsan-a! Lekin hozir rasmlarni ko'radigan ko'zim (Gemini) o'chiq ekan 😅"
-            )
+            if is_audio:
+                fallback = (
+                    "Voy, ovozli xabaringni eshitgim kelgandi, lekin hozir Gemini ulanmagan ekan — matn qilib yozib yubor!"
+                )
+            elif is_video:
+                fallback = (
+                    "Videongni ko'rgim kelgandi, lekin hozir Gemini ulanmagan ekan — bir ozdan keyin yubor!"
+                )
+            elif is_pdf:
+                fallback = (
+                    "PDF hujjatni o'qigim kelgandi, lekin hozir Gemini ulanmagan ekan 😅"
+                )
+            else:
+                fallback = "Rasm yuboribsan-a! Lekin hozir rasmlarni ko'radigan ko'zim (Gemini) o'chiq ekan 😅"
             self.memory.add_message(user_id, "user", f"{media_tag} {caption}".strip(), "media_fallback", chat_id=chat_id)
             self.memory.add_message(user_id, "bot", fallback, "media_fallback", chat_id=chat_id)
             return ReplyResult(
@@ -675,11 +684,22 @@ class JishukaEngine:
             bubbles = list(parsed["bubbles"])
             media_note = parsed["media_note"]
         else:
-            visible_text = (
-                "Kechirasan, ovozli xabaringni yaxshi eshitolmay qoldim, yana bir yubor yoki yozib qo'y-chi!"
-                if is_audio
-                else "Voy, rasmni ochishda nimadir xato bo'ldi shekilli, yana bir tashlab ko'r-chi!"
-            )
+            if is_audio:
+                visible_text = (
+                    "Kechirasan, ovozli xabaringni yaxshi eshitolmay qoldim, yana bir yubor yoki yozib qo'y-chi!"
+                )
+            elif is_video:
+                visible_text = (
+                    "Voy, videoni ko'rishda nimadir xato bo'ldi — sal qisqaroq yoki kichikroq qilib qayta yubor-chi 🎬"
+                )
+            elif is_pdf:
+                visible_text = (
+                    "Voy, PDF hujjatni o'qishda xatolik bo'ldi, yana bir yuborib ko'r-chi 📄"
+                )
+            else:
+                visible_text = (
+                    "Voy, rasmni ochishda nimadir xato bo'ldi shekilli, yana bir tashlab ko'r-chi!"
+                )
             voice_script = visible_text
             bubbles = [visible_text]
 
