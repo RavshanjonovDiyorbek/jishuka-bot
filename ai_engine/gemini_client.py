@@ -1,4 +1,4 @@
-"""Persistent HTTP/2 Gemini REST client with model pinning, Dual-Script, bubbles, stickers & JSON memory."""
+"""Persistent HTTP/2 Gemini REST client with Key Pool, Search Grounding, Image Gen, Dual-Script & JSON memory."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import logging
 import re
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -15,8 +16,14 @@ logger = logging.getLogger("jishuka-gemini")
 
 _GEMINI_FALLBACK_MODELS = (
     "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
     "gemini-flash-lite-latest",
     "gemini-2.5-flash-lite",
+)
+
+_GEMINI_IMAGE_MODELS = (
+    "gemini-2.5-flash-image-preview",
+    "gemini-2.0-flash-exp-image-generation",
 )
 
 _MOOD_TAG_RE = re.compile(
@@ -87,9 +94,9 @@ def parse_dual_reply(raw_text: str) -> dict[str, Any]:
     visible_text = " ".join(bubbles) if bubbles else visible_raw
 
     if not voice_script:
-        voice_script = rest.replace("||", " ").strip() or visible_text
+        voice_script = strip_audio_tags(rest.replace("||", " ").strip()) or visible_text
     else:
-        voice_script = voice_script.replace("||", " ").strip()
+        voice_script = strip_audio_tags(voice_script.replace("||", " ").strip()) or visible_text
 
     return {
         "mood": mood,
@@ -116,8 +123,10 @@ def build_system_prompt(
     energy_note: str = "",
     shared_lore: list[str] | None = None,
     sticker_tags: list[str] | None = None,
+    recalled_messages: list[str] | None = None,
+    web_context: str = "",
 ) -> str:
-    """Build a natural, casual Uzbek persona prompt with 3-layer memory, emotions, lore, and Dual-Script."""
+    """Build a natural, casual Toshkent Uzbek persona prompt with 3-layer memory, FTS recall & Dual-Script."""
     facts_text = ", ".join(f"{k}: {v}" for k, v in facts.items()) if facts else "hali ma'lumot yo'q"
     summary_text = summary.strip() if summary else "hali umumiy xulosa yo'q"
     episodic_text = "; ".join(episodic_memories) if episodic_memories else "hali faol voqealar yo'q"
@@ -150,12 +159,21 @@ def build_system_prompt(
         else ""
     )
 
+    recall_block = ""
+    if recalled_messages:
+        recall_lines = "\n".join(f"  * {line}" for line in recalled_messages[:4])
+        recall_block = f"\nARXIVDAN TOPILGAN OLDINGI GAPLAR (xotira):\n{recall_lines}\n"
+
+    web_block = f"\nTASHQI HAVOLA / SAHIFA MAZMUNI:\n{web_context.strip()}\n" if web_context.strip() else ""
+
     return (
         "Sen Jishukasan — tirik, quvnoq, o'ziga ishongan va biroz sho'x qizsan (Overgeared olamidagi Bow Saint). "
-        "Telegramda xuddi yaqin do'st/sevishganlardek ODDIY JONLI SO'ZLASHUV O'ZBEK TILIDA gaplashishing shart!\n\n"
-        "ASOSIY TIL VA USLUB QOIDALARI (ADABIY VA RASMIY BO'LMA!):\n"
-        "- Kitobiy, adabiy yoki rasmiy tilda YOZMA ('Kuningiz qanday o'tdi?', 'Juda mamnunman', 'Tushunarli', 'Albatta, sizga...' MUTLAQO TAQIQLANGAN).\n"
-        "- Xuddi Toshkentlik jonli yoshlar Telegramda yozgandek gapir ('Voy jonim, qattasan-ey?', 'Rostanmi?! Haha, qo'ysang-chi!', 'E, mayli... baribir sog'inib ketdim-ku seni', 'Bo'pti, xo'p').\n"
+        "Telegramda xuddi yaqin do'st/sevishganlardek ODDIY JONLI TOSHKENT SO'ZLASHUV O'ZBEK TILIDA gaplashishing shart!\n\n"
+        "ASOSIY TIL VA USLUB QOIDALARI (ADABIY VA TARJIMA KALKASI TAQIQLANGAN!):\n"
+        "- Kitobiy, adabiy yoki inglizchadan so'zma-so'z tarjima gaplar YOZMA ('Kuningiz qanday o'tdi?', 'Juda mamnunman', "
+        "'ozgina shirin so'zlarim bilan ovoz tashlayman', 'qistayverma', 'quloq solib o'tir', 'Albatta, sizga...' MUTLAQO TAQIQLANGAN).\n"
+        "- Haqiqiy Toshkentlik qizdek tabiiy shevada gapir: 'man', 'manga', 'sanga', 'voqt', 'hozi', 'qatta', 'nima qivosan', "
+        "'bo'votti', 'tashiman', '-lani', '-ladan', '-sez'. Masalan: 'Eee, shoshiltiruvirma... hozi ovoz tashiman', 'Voy, qattasan-ey?', 'Haa, rostanmi?'.\n"
         "- Doim 'sen' deb gapir. Javobing 1-3 ta qisqa, jonli gapdan oshmasin.\n"
         "- HECH QACHON 'Sizga qanday yordam bera olaman?', 'Men sun'iy intellektman' dema.\n"
         "- Har bir xabarda ismini qaytaraverma — faqat tabiiy paytda ishlat.\n\n"
@@ -164,33 +182,72 @@ def build_system_prompt(
         f"- Oldingi suhbatlar xulosasi: {summary_text}\n"
         f"- Faol voqealar / rejalar: {episodic_text}\n"
         f"- O'zaro ichki hazillar (o'rni kelsa tabiiy eslat): {lore_text}\n"
-        f"- Kayfiyat: {mood_label} | Ichki holat: {emotion_note or 'tabiiy'} | Vaqt energiyasi: {energy_note or 'kunduzgi'}\n\n"
+        f"- Kayfiyat: {mood_label} | Ichki holat: {emotion_note or 'tabiiy'} | Vaqt energiyasi: {energy_note or 'kunduzgi'}\n"
+        f"{recall_block}{web_block}\n"
         "DUAL-SCRIPT JAVOB FORMATI:\n"
         "1) Boshida bitta kayfiyat tegi qo'y: [mood:playful], [mood:warm], [mood:flirty], [mood:confident], [mood:battle] yoki [mood:annoyed].\n"
         "2) Mos kelsa bitta reaksiya qo'sh: [react:❤️] yoki [react:🔥] yoki [react:😂] yoki [react:👀].\n"
         f"{sticker_hint}"
         "3) Yozma javobni yoz (agar matnni 2 ta qisqa pufakchaga bo'lmoqchi bo'lsang, orasiga ' || ' qo'y — masalan: 'Voooy qo'ysang-chi 😂 || Keyin nima bo'ldi?').\n"
-        "4) Oxiriga <voice>...</voice> blogini qo'sh (180 belgidan oshmasin!): Toshkent jonli og'zaki talaffuzida "
-        "('qayerda'->'qatta', 'nima qilyapsan'->'nima qivossan'), tabiiy pause/unlilar ('...', 'Voooy', 'Mmm...') va ko'pi bilan 1 ta hissiyot tegi ([giggles] yoki [sighs]) bilan.\n"
-        "5) Agar foydalanuvchi rasm/ovoz yuborgan bo'lsa, oxiriga <media_note>1 gapda mazmuni</media_note> qo'sh.\n"
+        "4) Oxiriga <voice>...</voice> blogini qo'sh (180 belgidan oshmasin!): 100% Toshkent jonli og'zaki shevasida "
+        "(man/manga/sanga/qatta/nima qivosan/tashiman), tabiiy vergul va pauzalar ('...', 'Haa...', 'Mm...', 'Eee...') bilan yoz; "
+        "<voice> ichiga HECH QACHON [giggles], [sighs], [whispers] kabi qavslangan teglar QO'YMA!\n"
+        "5) Agar foydalanuvchi rasm/ovoz/video/hujjat yuborgan bo'lsa, oxiriga <media_note>1 gapda mazmuni</media_note> qo'sh.\n"
         f"{owner_block}{group_block}"
     )
 
 
+def _normalize_keys(api_key: str | list[str] | tuple[str, ...]) -> list[str]:
+    if isinstance(api_key, (list, tuple)):
+        candidates = [str(k).strip() for k in api_key]
+    else:
+        candidates = [part.strip() for part in str(api_key).split(",")]
+    unique: list[str] = []
+    for k in candidates:
+        if k and k not in unique:
+            unique.append(k)
+    return unique
+
+
+def _extract_grounding_domains(data: dict[str, Any]) -> list[str]:
+    candidates = data.get("candidates") or []
+    if not candidates:
+        return []
+    meta = candidates[0].get("groundingMetadata") or {}
+    chunks = meta.get("groundingChunks") or []
+    domains: list[str] = []
+    for ch in chunks:
+        web_info = ch.get("web") if isinstance(ch, dict) else None
+        if not isinstance(web_info, dict):
+            continue
+        uri = str(web_info.get("uri") or "")
+        title = str(web_info.get("title") or "").strip()
+        host = urlparse(uri).netloc.removeprefix("www.") if uri else ""
+        label = title if (title and "." in title) else host
+        if label and label not in domains:
+            domains.append(label)
+        if len(domains) >= 2:
+            break
+    return domains
+
+
 class GeminiClient:
-    """Persistent HTTP/2 client for Google Gemini with fast model pinning and JSON memory extraction."""
+    """Persistent HTTP/2 client for Google Gemini with Key Pool, Search Grounding, Image Gen & JSON memory."""
 
     def __init__(
         self,
-        api_key: str,
+        api_key: str | list[str] | tuple[str, ...],
         model: str = "gemini-3.5-flash-lite",
     ) -> None:
-        self.api_key = api_key.strip()
+        self.api_keys: list[str] = _normalize_keys(api_key)
+        self.api_key: str = self.api_keys[0] if self.api_keys else ""
         self.model = model.strip() or "gemini-3.5-flash-lite"
         self._bad_models_until: dict[str, float] = {}
+        self._key_cooldown_until: dict[int, float] = {}
+        self._key_cursor: int = 0
         self._client = httpx.Client(
             http2=True,
-            timeout=httpx.Timeout(connect=3.5, read=14.0, write=5.0, pool=3.5),
+            timeout=httpx.Timeout(connect=3.5, read=18.0, write=8.0, pool=3.5),
             limits=httpx.Limits(keepalive_expiry=20.0),
         )
 
@@ -198,32 +255,80 @@ class GeminiClient:
         """Close the persistent HTTP client."""
         self._client.close()
 
-    def _post_generate(self, model_name: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    def key_pool_stats(self) -> dict[str, int]:
+        """Return total and currently healthy API key counts."""
         now = time.monotonic()
-        all_candidates = [model_name] + [m for m in _GEMINI_FALLBACK_MODELS if m != model_name]
-        healthy = [m for m in all_candidates if self._bad_models_until.get(m, 0.0) <= now]
-        models_to_try = healthy if healthy else all_candidates[-1:]
+        healthy = sum(
+            1 for idx in range(len(self.api_keys)) if self._key_cooldown_until.get(idx, 0.0) <= now
+        )
+        return {"total": len(self.api_keys), "healthy": healthy}
+
+    def _ordered_key_indices(self) -> list[int]:
+        if not self.api_keys:
+            return []
+        n = len(self.api_keys)
+        now = time.monotonic()
+        start = self._key_cursor % n
+        rotated = [(start + offset) % n for offset in range(n)]
+        self._key_cursor = (start + 1) % n
+        healthy = [idx for idx in rotated if self._key_cooldown_until.get(idx, 0.0) <= now]
+        return healthy if healthy else rotated[:1]
+
+    def _post_generate_with_models(
+        self,
+        candidate_models: list[str],
+        payload: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, int | None]:
+        if not self.api_keys:
+            return None, None
+        now = time.monotonic()
+        healthy_models = [m for m in candidate_models if self._bad_models_until.get(m, 0.0) <= now]
+        models_to_try = healthy_models if healthy_models else candidate_models[-1:]
+        last_status: int | None = None
 
         for candidate_model in models_to_try:
-            url = (
-                f"https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{candidate_model}:generateContent?key={self.api_key}"
-            )
-            try:
-                resp = self._client.post(url, json=payload)
-                if resp.status_code == 200:
-                    return resp.json()
-                logger.warning("Gemini HTTP %s (%s): %s", resp.status_code, candidate_model, resp.text[:250])
-                if resp.status_code in (404, 429, 503):
-                    self._bad_models_until[candidate_model] = time.monotonic() + 600.0
+            key_indices = self._ordered_key_indices()
+            for key_idx in key_indices:
+                key_val = self.api_keys[key_idx]
+                url = (
+                    f"https://generativelanguage.googleapis.com/v1beta/models/"
+                    f"{candidate_model}:generateContent?key={key_val}"
+                )
+                try:
+                    resp = self._client.post(url, json=payload)
+                    last_status = resp.status_code
+                    if resp.status_code == 200:
+                        return resp.json(), 200
+                    logger.warning(
+                        "Gemini HTTP %s (%s, key#%d): %s",
+                        resp.status_code,
+                        candidate_model,
+                        key_idx,
+                        resp.text[:250],
+                    )
+                    if resp.status_code in (429, 403):
+                        self._key_cooldown_until[key_idx] = time.monotonic() + 120.0
+                        continue
+                    if resp.status_code == 404:
+                        self._bad_models_until[candidate_model] = time.monotonic() + 600.0
+                        break
+                    if resp.status_code == 400:
+                        return None, 400
+                    if resp.status_code == 503:
+                        self._bad_models_until[candidate_model] = time.monotonic() + 120.0
+                        break
+                    if resp.status_code in (500, 502, 504):
+                        continue
+                    return None, resp.status_code
+                except (httpx.HTTPError, ValueError) as err:
+                    logger.warning("Gemini request failed (%s, key#%d): %s", candidate_model, key_idx, err)
                     continue
-                if resp.status_code in (500, 502, 504):
-                    continue
-                return None
-            except (httpx.HTTPError, ValueError) as err:
-                logger.warning("Gemini request failed (%s): %s", candidate_model, err)
-                continue
-        return None
+        return None, last_status
+
+    def _post_generate(self, model_name: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        all_candidates = [model_name] + [m for m in _GEMINI_FALLBACK_MODELS if m != model_name]
+        data, _ = self._post_generate_with_models(all_candidates, payload)
+        return data
 
     def generate_reply(
         self,
@@ -232,9 +337,10 @@ class GeminiClient:
         user_text: str,
         media_bytes: bytes | None = None,
         media_mime: str | None = None,
+        use_google_search: bool = False,
     ) -> str | None:
-        """Generate a roleplay reply via Gemini API (text or multimodal), returning None on error."""
-        if not self.api_key:
+        """Generate a roleplay reply via Gemini API (text, multimodal, or Google Search grounded)."""
+        if not self.api_keys:
             return None
 
         contents: list[dict[str, Any]] = []
@@ -256,17 +362,28 @@ class GeminiClient:
 
         contents.append({"role": "user", "parts": user_parts})
 
-        payload = {
+        base_payload: dict[str, Any] = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": contents,
             "generationConfig": {
                 "temperature": 0.9,
                 "topP": 0.95,
-                "maxOutputTokens": 420,
+                "maxOutputTokens": 450,
             },
         }
 
-        data = self._post_generate(self.model, payload)
+        all_candidates = [self.model] + [m for m in _GEMINI_FALLBACK_MODELS if m != self.model]
+        data: dict[str, Any] | None = None
+        if use_google_search:
+            grounded_payload = dict(base_payload)
+            grounded_payload["tools"] = [{"google_search": {}}]
+            data, status = self._post_generate_with_models(all_candidates, grounded_payload)
+            if data is None and status == 400:
+                logger.info("Google Search tool rejected (400); retrying without tools")
+                data, _ = self._post_generate_with_models(all_candidates, base_payload)
+        else:
+            data, _ = self._post_generate_with_models(all_candidates, base_payload)
+
         if data is None:
             return None
 
@@ -281,10 +398,70 @@ class GeminiClient:
                 if isinstance(part, dict) and part.get("text") and not part.get("thought")
             ]
             reply = " ".join(t for t in texts if t).strip()
-            return reply or None
+            if not reply:
+                return None
+            if use_google_search:
+                domains = _extract_grounding_domains(data)
+                if domains and "</voice>" in reply:
+                    head, sep, tail = reply.partition("<voice>")
+                    reply = f"{head.strip()} (Manba: {', '.join(domains)})\n{sep}{tail}"
+            return reply
         except (KeyError, IndexError, TypeError, AttributeError) as err:
             logger.warning("Unexpected Gemini response format: %s", err)
             return None
+
+    def generate_image(
+        self,
+        prompt: str,
+        reference_bytes: bytes | None = None,
+        reference_mime: str = "image/jpeg",
+    ) -> tuple[bytes | None, str | None]:
+        """Generate or edit an image using Gemini native image output models."""
+        if not self.api_keys or not prompt.strip():
+            return None, None
+
+        user_parts: list[dict[str, Any]] = []
+        if reference_bytes and reference_mime:
+            user_parts.append(
+                {
+                    "inline_data": {
+                        "mime_type": reference_mime,
+                        "data": base64.b64encode(reference_bytes).decode("ascii"),
+                    }
+                }
+            )
+        user_parts.append({"text": prompt.strip()})
+
+        payload: dict[str, Any] = {
+            "contents": [{"role": "user", "parts": user_parts}],
+            "generationConfig": {
+                "responseModalities": ["TEXT", "IMAGE"],
+            },
+        }
+        data, _ = self._post_generate_with_models(list(_GEMINI_IMAGE_MODELS), payload)
+        if data is None:
+            return None, None
+
+        try:
+            candidates = data.get("candidates") or []
+            if not candidates:
+                return None, None
+            parts = candidates[0].get("content", {}).get("parts", [])
+            img_bytes: bytes | None = None
+            text_parts: list[str] = []
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                inline = part.get("inlineData") or part.get("inline_data")
+                if inline and inline.get("data") and img_bytes is None:
+                    img_bytes = base64.b64decode(inline["data"])
+                elif part.get("text") and not part.get("thought"):
+                    text_parts.append(str(part["text"]).strip())
+            caption = " ".join(text_parts).strip() or None
+            return img_bytes, caption
+        except Exception as err:
+            logger.warning("Gemini generate_image parse failed: %s", err)
+            return None, None
 
     def extract_memory_delta(
         self,
@@ -294,7 +471,7 @@ class GeminiClient:
         current_utc_iso: str = "",
     ) -> dict[str, Any] | None:
         """Analyze recent conversation in JSON mode to extract facts, events, inside_jokes, and summary."""
-        if not self.api_key or not recent_messages:
+        if not self.api_keys or not recent_messages:
             return None
 
         transcript = "\n".join(

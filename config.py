@@ -32,6 +32,10 @@ def _parse_bool(raw: str, default: bool = True) -> bool:
     return cleaned in {"1", "true", "yes", "on"}
 
 
+def _parse_csv_list(raw: str) -> list[str]:
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
 @dataclass(frozen=True)
 class Config:
     """Runtime settings for the Jishuka Telegram bot."""
@@ -41,12 +45,18 @@ class Config:
     db_path: str
     database_url: str
     gemini_api_key: str
+    gemini_api_keys: tuple[str, ...]
     gemini_model: str
     tts_provider: str
     gemini_tts_voice: str
     elevenlabs_api_key: str
     elevenlabs_voice_id: str
     elevenlabs_model: str
+    kotib_api_key: str
+    kotib_voice: str
+    fish_api_key: str
+    fish_voice_id: str
+    dashboard_token: str
     webhook_url: str
     webhook_secret: str
     timezone: str
@@ -57,18 +67,31 @@ class Config:
 
 def load_config() -> Config:
     """Load configuration from environment variables with safe defaults."""
+    primary_key = os.getenv("GEMINI_API_KEY", "").strip()
+    extra_keys = _parse_csv_list(os.getenv("GEMINI_API_KEYS", ""))
+    merged_keys: list[str] = []
+    for candidate in ([primary_key] if primary_key else []) + extra_keys:
+        if candidate and candidate not in merged_keys:
+            merged_keys.append(candidate)
+
     return Config(
         bot_token=os.getenv("BOT_TOKEN", "").strip(),
         admin_ids=_parse_admin_ids(os.getenv("ADMIN_IDS", "")),
         db_path=os.getenv("DB_PATH", "data/jishuka.db").strip() or "data/jishuka.db",
         database_url=os.getenv("DATABASE_URL", "").strip(),
-        gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+        gemini_api_key=merged_keys[0] if merged_keys else "",
+        gemini_api_keys=tuple(merged_keys),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
         tts_provider=os.getenv("TTS_PROVIDER", "elevenlabs").strip().lower() or "elevenlabs",
-        gemini_tts_voice=os.getenv("GEMINI_TTS_VOICE", "Leda").strip() or "Leda",
+        gemini_tts_voice=os.getenv("GEMINI_TTS_VOICE", "Despina").strip() or "Despina",
         elevenlabs_api_key=os.getenv("ELEVENLABS_API_KEY", "").strip(),
         elevenlabs_voice_id=os.getenv("ELEVENLABS_VOICE_ID", "EXAVITQu4vr4xnSDxMaL").strip() or "EXAVITQu4vr4xnSDxMaL",
         elevenlabs_model=os.getenv("ELEVENLABS_MODEL", "eleven_v4").strip() or "eleven_v4",
+        kotib_api_key=os.getenv("KOTIB_API_KEY", "").strip(),
+        kotib_voice=os.getenv("KOTIB_VOICE", "Laylo").strip() or "Laylo",
+        fish_api_key=os.getenv("FISH_AUDIO_API_KEY", "").strip(),
+        fish_voice_id=os.getenv("FISH_AUDIO_VOICE_ID", "").strip(),
+        dashboard_token=os.getenv("DASHBOARD_TOKEN", "").strip(),
         webhook_url=os.getenv("WEBHOOK_URL", "").strip().rstrip("/"),
         webhook_secret=os.getenv("WEBHOOK_SECRET", "").strip(),
         timezone=os.getenv("BOT_TIMEZONE", "Asia/Tashkent").strip() or "Asia/Tashkent",

@@ -12,7 +12,7 @@ from aiogram import Bot
 from aiogram.types import BufferedInputFile
 
 from ai_engine.engine import JishukaEngine, ReplyResult
-from ai_engine.tts import ElevenLabsTTS, GeminiTTS
+from ai_engine.tts import ElevenLabsTTS, FishAudioTTS, GeminiTTS, KotibTTS
 from config import Config
 
 logger = logging.getLogger("jishuka-proactive")
@@ -28,11 +28,15 @@ class ProactiveEngine:
         gemini_tts: GeminiTTS | None,
         eleven_tts: ElevenLabsTTS | None,
         cfg: Config,
+        kotib_tts: KotibTTS | None = None,
+        fish_tts: FishAudioTTS | None = None,
     ) -> None:
         self.engine = engine
         self.bot = bot
         self.gemini_tts = gemini_tts
         self.eleven_tts = eleven_tts
+        self.kotib_tts = kotib_tts
+        self.fish_tts = fish_tts
         self.cfg = cfg
         self._lock = asyncio.Lock()
         try:
@@ -51,19 +55,32 @@ class ProactiveEngine:
 
     async def _deliver(self, user_id: int, result: ReplyResult) -> None:
         voice_enabled = self.engine.get_setting("voice_enabled", "on") == "on"
-        has_tts = (self.gemini_tts is not None) or (self.eleven_tts is not None)
+        has_tts = any(
+            p is not None for p in (self.gemini_tts, self.eleven_tts, self.kotib_tts, self.fish_tts)
+        )
         if voice_enabled and has_tts and result.send_voice:
             provider = self.engine.get_setting("tts_provider", self.cfg.tts_provider)
             g_voice = self.engine.get_setting("gemini_voice", "") or self.cfg.gemini_tts_voice
             e_voice = self.engine.get_setting("voice_id", "") or self.cfg.elevenlabs_voice_id
+            k_voice = self.engine.get_setting("kotib_voice", "") or self.cfg.kotib_voice
+            f_voice = self.engine.get_setting("fish_voice_id", "") or self.cfg.fish_voice_id
 
+            order = [provider] + [p for p in ("kotib", "fish", "elevenlabs", "gemini") if p != provider]
             audio_bytes: bytes | None = None
-            if provider == "elevenlabs":
-                if self.eleven_tts is not None:
+            for prov in order:
+                if prov == "kotib" and self.kotib_tts is not None:
+                    audio_bytes = await asyncio.to_thread(
+                        self.kotib_tts.synthesize, result.voice_script, k_voice, result.mood
+                    )
+                elif prov == "fish" and self.fish_tts is not None:
+                    audio_bytes = await asyncio.to_thread(
+                        self.fish_tts.synthesize, result.voice_script, f_voice, result.mood
+                    )
+                elif prov == "elevenlabs" and self.eleven_tts is not None:
                     audio_bytes = await asyncio.to_thread(
                         self.eleven_tts.synthesize, result.voice_script, e_voice, result.mood
                     )
-                if audio_bytes is None and self.gemini_tts is not None:
+                elif prov == "gemini" and self.gemini_tts is not None:
                     audio_bytes = await asyncio.to_thread(
                         self.gemini_tts.synthesize,
                         result.voice_script,
@@ -72,20 +89,8 @@ class ProactiveEngine:
                         result.is_owner,
                         result.user_name,
                     )
-            else:
-                if self.gemini_tts is not None:
-                    audio_bytes = await asyncio.to_thread(
-                        self.gemini_tts.synthesize,
-                        result.voice_script,
-                        g_voice,
-                        result.mood,
-                        result.is_owner,
-                        result.user_name,
-                    )
-                if audio_bytes is None and self.eleven_tts is not None:
-                    audio_bytes = await asyncio.to_thread(
-                        self.eleven_tts.synthesize, result.voice_script, e_voice, result.mood
-                    )
+                if audio_bytes:
+                    break
 
             if audio_bytes:
                 await self.bot.send_voice(

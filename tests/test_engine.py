@@ -10,10 +10,27 @@ import unittest
 from datetime import datetime, timezone
 
 from ai_engine import JishukaEngine
+from ai_engine.dashboard import get_dashboard_token
 from ai_engine.emotion import circadian_energy, update_emotional_state
-from ai_engine.gemini_client import build_system_prompt, parse_dual_reply, parse_mood_tag, strip_audio_tags
+from ai_engine.gemini_client import (
+    GeminiClient,
+    build_system_prompt,
+    parse_dual_reply,
+    parse_mood_tag,
+    strip_audio_tags,
+)
 from ai_engine.nlp import extract_facts
-from ai_engine.tts import GeminiTTS, _pcm_to_ogg_opus, _prepare_uzbek_for_tts, make_voice_cache_key
+from ai_engine.tts import (
+    FishAudioTTS,
+    GeminiTTS,
+    KotibTTS,
+    _pcm_to_ogg_opus,
+    _prepare_uzbek_for_tts,
+    make_voice_cache_key,
+    to_tashkent_spoken,
+)
+from ai_engine.web_tools import extract_urls, is_safe_url, needs_web_search
+from config import Config
 
 
 class JishukaEngineTests(unittest.TestCase):
@@ -236,7 +253,7 @@ class JishukaEngineTests(unittest.TestCase):
         cleaned = _prepare_uzbek_for_tts(raw)
         self.assertNotIn("**", cleaned)
         self.assertNotIn("https://", cleaned)
-        self.assertIn("[giggles]", cleaned)
+        self.assertNotIn("[giggles]", cleaned)
         self.assertIn("салом,", cleaned.lower())
         self.assertIn("қалесан?!", cleaned.lower())
         self.assertIn("йўқ,", cleaned.lower())
@@ -256,8 +273,9 @@ class JishukaEngineTests(unittest.TestCase):
         self.assertEqual(parsed["mood"], "flirty")
         self.assertEqual(parsed["reaction"], "❤️")
         self.assertEqual(parsed["text"], "Voy jonim, qayerda yuribsan?")
-        self.assertIn("[sighs]", parsed["voice_script"])
-        self.assertIn("[giggles]", parsed["voice_script"])
+        self.assertNotIn("[sighs]", parsed["voice_script"])
+        self.assertNotIn("[giggles]", parsed["voice_script"])
+        self.assertIn("Voooy jonim... qatta yuribsan-ey?", parsed["voice_script"])
         self.assertEqual(parsed["media_note"], "Kofe ichib o'tirgan rasm yubordi")
 
         class DualStubGemini:
@@ -278,7 +296,7 @@ class JishukaEngineTests(unittest.TestCase):
             res = eng.reply_rich(8822727448, "Diyorbek", "salom", chat_id=8822727448, voice_mode="on")
             self.assertEqual(res.text, "Voy jonim, nima gap?")
             self.assertNotIn("[giggles]", res.text)
-            self.assertIn("[giggles]", res.voice_script)
+            self.assertNotIn("[giggles]", res.voice_script)
             self.assertEqual(res.reaction, "🔥")
             self.assertTrue(res.send_voice)
         finally:
@@ -310,14 +328,23 @@ class JishukaEngineTests(unittest.TestCase):
         self.engine.memory.mark_episodic_done(due[0]["id"])
         self.assertEqual(len(self.engine.memory.get_due_followups("2026-12-09T12:00:00+00:00")), 0)
 
-    def test_gemini_tts_preserves_inline_tags_in_directors_notes(self) -> None:
-        gtts = GeminiTTS("fake-key", "Leda")
+    def test_gemini_tts_anti_acting_and_tashkent_spoken(self) -> None:
+        spoken = to_tashkent_spoken("Men hozir senga xabarlarni qayerda yozishni tashlayman")
+        self.assertIn("Man", spoken)
+        self.assertIn("hozi", spoken)
+        self.assertIn("sanga", spoken)
+        self.assertIn("xabarlani", spoken)
+        self.assertIn("qatta", spoken)
+        self.assertIn("tashiman", spoken)
+
+        gtts = GeminiTTS("fake-key", "Despina")
         try:
-            prompt = gtts._prepare_prompt("Voooy jonim... [giggles] sog'indim!", "flirty", is_owner=True, target_name="Diyorbek")
+            prompt = gtts._prepare_prompt("Voooy jonim... [giggles] men hozir boraman!", "flirty", is_owner=True, target_name="Diyorbek")
             self.assertIn("# AUDIO PROFILE", prompt)
             self.assertIn("#### TRANSCRIPT", prompt)
-            self.assertIn("[giggles]", prompt)
-            self.assertIn("Vooy jonim", prompt)
+            self.assertIn("NO acting", prompt)
+            self.assertNotIn("[giggles]", prompt)
+            self.assertIn("man hozi", prompt.lower())
         finally:
             gtts.close()
 
@@ -396,6 +423,103 @@ class JishukaEngineTests(unittest.TestCase):
             self.assertEqual(calls["n"], 1)
         finally:
             gtts.close()
+
+    def test_gemini_key_pool_rotation_and_cooldown(self) -> None:
+        client = GeminiClient(["key1", "key2"], "gemini-3.5-flash-lite")
+
+        class FakeResp:
+            def __init__(self, status_code: int, body: dict | None = None) -> None:
+                self.status_code = status_code
+                self._body = body or {}
+                self.text = "rate limited" if status_code == 429 else "ok"
+
+            def json(self) -> dict:
+                return self._body
+
+        called_keys: list[str] = []
+
+        class PoolFakeClient:
+            def post(self, url: str, json: dict) -> FakeResp:
+                used_key = url.split("key=")[-1]
+                called_keys.append(used_key)
+                if used_key == "key1":
+                    return FakeResp(429)
+                return FakeResp(200, {"candidates": [{"content": {"parts": [{"text": "Salom!"}]}}]})
+
+            def close(self) -> None:
+                pass
+
+        try:
+            client._client.close()
+            client._client = PoolFakeClient()  # type: ignore[assignment]
+            reply = client.generate_reply("sys", [], "salom")
+            self.assertEqual(reply, "Salom!")
+            self.assertEqual(called_keys, ["key1", "key2"])
+            stats = client.key_pool_stats()
+            self.assertEqual(stats["total"], 2)
+            self.assertEqual(stats["healthy"], 1)
+        finally:
+            client.close()
+
+    def test_web_tools_ssrf_and_search_detection(self) -> None:
+        self.assertFalse(is_safe_url("http://127.0.0.1:8080/secret"))
+        self.assertFalse(is_safe_url("http://localhost:10000/ping"))
+        self.assertFalse(is_safe_url("http://169.254.169.254/latest/meta-data/"))
+        self.assertFalse(is_safe_url("http://10.0.0.1/admin"))
+        self.assertFalse(is_safe_url("ftp://example.com/file"))
+        self.assertEqual(extract_urls("Mana video https://youtu.be/abc123!"), ["https://youtu.be/abc123"])
+        self.assertTrue(needs_web_search("Bugun Toshkentda ob-havo qanday?"))
+        self.assertTrue(needs_web_search("Dollar kursi bugun necha pul?"))
+        self.assertFalse(needs_web_search("Yaxshimisan jonim"))
+
+    def test_memory_search_messages_and_tts_providers(self) -> None:
+        self.engine.memory.add_message(77, "user", "Kecha braziliyalik kofe ichgandim", "gemini", chat_id=77)
+        self.engine.memory.add_message(77, "bot", "Zo'r-ku, manga ham olib kel!", "gemini", chat_id=77)
+        hits = self.engine.search_memory("kofe", user_id=77, limit=5)
+        self.assertEqual(len(hits), 1)
+        self.assertIn("braziliyalik kofe", hits[0]["text"])
+
+        ktts = KotibTTS("kotib-key", "Laylo")
+        ftts = FishAudioTTS("fish-key", "ref-123")
+        try:
+            self.assertEqual(ktts.list_voices()[0]["voice_id"], "Laylo")
+            self.assertEqual(ftts.default_voice_id, "ref-123")
+        finally:
+            ktts.close()
+            ftts.close()
+
+    def test_dashboard_token_generation(self) -> None:
+        cfg_auto = Config(
+            bot_token="12345:ABC",
+            admin_ids={1},
+            db_path="data/jishuka.db",
+            database_url="",
+            gemini_api_key="k",
+            gemini_api_keys=("k",),
+            gemini_model="gemini-3.5-flash-lite",
+            tts_provider="elevenlabs",
+            gemini_tts_voice="Despina",
+            elevenlabs_api_key="",
+            elevenlabs_voice_id="v",
+            elevenlabs_model="eleven_v4",
+            kotib_api_key="",
+            kotib_voice="Laylo",
+            fish_api_key="",
+            fish_voice_id="",
+            dashboard_token="",
+            webhook_url="",
+            webhook_secret="",
+            timezone="Asia/Tashkent",
+            voice_mode="auto",
+            proactive_enabled=True,
+            port=None,
+        )
+        tok = get_dashboard_token(cfg_auto)
+        self.assertEqual(len(tok), 32)
+        self.assertEqual(tok, get_dashboard_token(cfg_auto))
+
+        cfg_explicit = Config(**{**cfg_auto.__dict__, "dashboard_token": "my-secret-token"})
+        self.assertEqual(get_dashboard_token(cfg_explicit), "my-secret-token")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""TTS clients: Gemini 2.5 Flash TTS (Circuit Breaker, safe Director's Notes, fast DSP) & ElevenLabs."""
+"""TTS clients: Gemini 2.5 Flash TTS (Anti-Acting Phone Voice), ElevenLabs, Kotib AI & Fish Audio."""
 
 from __future__ import annotations
 
@@ -41,12 +41,50 @@ _UZ_ABBREVIATIONS: dict[str, str] = {
     "kn": "keyin",
 }
 
-_GEMINI_PHONETIC_SWAPS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\bqayerda\b", re.IGNORECASE), "qatta"),
-    (re.compile(r"\bnima qilyapsan\b", re.IGNORECASE), "nima qivossan"),
-    (re.compile(r"\bbo'lyapti\b", re.IGNORECASE), "bo'votti"),
-    (re.compile(r"\bbo'lopti\b", re.IGNORECASE), "bo'pti"),
-    (re.compile(r"\bolib kel\b", re.IGNORECASE), "obke"),
+
+def _case_repl(replacement: str):
+    def _fn(match: re.Match[str]) -> str:
+        word = match.group(0)
+        if word.isupper() and len(word) > 1:
+            return replacement.upper()
+        if word[0].isupper():
+            return replacement[0].upper() + replacement[1:]
+        return replacement
+
+    return _fn
+
+
+_TASHKENT_WHOLE_SWAPS: list[tuple[re.Pattern[str], Any]] = [
+    (re.compile(r"\bnima qilyapsan\b", re.IGNORECASE), _case_repl("nima qivosan")),
+    (re.compile(r"\boz\s*gina shirin so'zlarim bilan\b", re.IGNORECASE), _case_repl("hozi")),
+    (re.compile(r"\bqistayverma\b", re.IGNORECASE), _case_repl("shoshiltiruvirma")),
+    (re.compile(r"\bolib kel\b", re.IGNORECASE), _case_repl("obke")),
+    (re.compile(r"\btashlayman\b", re.IGNORECASE), _case_repl("tashiman")),
+    (re.compile(r"\bqilyapsan\b", re.IGNORECASE), _case_repl("qivosan")),
+    (re.compile(r"\bqilyapman\b", re.IGNORECASE), _case_repl("qivomman")),
+    (re.compile(r"\bbo'lyapti\b", re.IGNORECASE), _case_repl("bo'votti")),
+    (re.compile(r"\bbo'lopti\b", re.IGNORECASE), _case_repl("bo'pti")),
+    (re.compile(r"\bqayerda\b", re.IGNORECASE), _case_repl("qatta")),
+    (re.compile(r"\bqayerga\b", re.IGNORECASE), _case_repl("qatga")),
+    (re.compile(r"\bqayerdan\b", re.IGNORECASE), _case_repl("qattan")),
+    (re.compile(r"\bmening\b", re.IGNORECASE), _case_repl("mani")),
+    (re.compile(r"\bsening\b", re.IGNORECASE), _case_repl("sani")),
+    (re.compile(r"\bmenga\b", re.IGNORECASE), _case_repl("manga")),
+    (re.compile(r"\bsenga\b", re.IGNORECASE), _case_repl("sanga")),
+    (re.compile(r"\bmen\b", re.IGNORECASE), _case_repl("man")),
+    (re.compile(r"\bvaqt\b", re.IGNORECASE), _case_repl("voqt")),
+    (re.compile(r"\bhozir\b", re.IGNORECASE), _case_repl("hozi")),
+]
+
+_TASHKENT_SUFFIX_SWAPS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"([a-zA-Z'ʻ]{2,})larni\b", re.IGNORECASE), r"\1lani"),
+    (re.compile(r"([a-zA-Z'ʻ]{2,})lardan\b", re.IGNORECASE), r"\1ladan"),
+    (re.compile(r"([a-zA-Z'ʻ]{2,})larga\b", re.IGNORECASE), r"\1laga"),
+    (re.compile(r"([a-zA-Z'ʻ]{2,})larda\b", re.IGNORECASE), r"\1lada"),
+    (re.compile(r"([a-zA-Z'ʻ]{2,})sangiz\b", re.IGNORECASE), r"\1sez"),
+    (re.compile(r"([a-zA-Z'ʻ]{2,})yapman\b", re.IGNORECASE), r"\1vomman"),
+    (re.compile(r"([a-zA-Z'ʻ]{2,})yapsan\b", re.IGNORECASE), r"\1vosan"),
+    (re.compile(r"([a-zA-Z'ʻ]{2,})yapti\b", re.IGNORECASE), r"\1votti"),
 ]
 
 _LORE_PHONETICS: list[tuple[re.Pattern[str], str]] = [
@@ -56,13 +94,13 @@ _LORE_PHONETICS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bJishuka\b", re.IGNORECASE), "Jishuka"),
 ]
 
-MOOD_VOICE_SETTINGS: dict[str, dict[str, float]] = {
-    "playful": {"stability": 0.40, "similarity_boost": 0.78, "style": 0.28},
-    "warm": {"stability": 0.44, "similarity_boost": 0.80, "style": 0.22},
-    "flirty": {"stability": 0.38, "similarity_boost": 0.80, "style": 0.30},
-    "confident": {"stability": 0.46, "similarity_boost": 0.78, "style": 0.24},
-    "battle": {"stability": 0.42, "similarity_boost": 0.80, "style": 0.32},
-    "annoyed": {"stability": 0.45, "similarity_boost": 0.78, "style": 0.25},
+MOOD_VOICE_SETTINGS: dict[str, dict[str, Any]] = {
+    "playful": {"stability": 0.62, "similarity_boost": 0.85, "style": 0.10, "use_speaker_boost": True},
+    "warm": {"stability": 0.68, "similarity_boost": 0.85, "style": 0.06, "use_speaker_boost": True},
+    "flirty": {"stability": 0.64, "similarity_boost": 0.85, "style": 0.08, "use_speaker_boost": True},
+    "confident": {"stability": 0.66, "similarity_boost": 0.85, "style": 0.08, "use_speaker_boost": True},
+    "battle": {"stability": 0.62, "similarity_boost": 0.85, "style": 0.12, "use_speaker_boost": True},
+    "annoyed": {"stability": 0.66, "similarity_boost": 0.85, "style": 0.05, "use_speaker_boost": True},
 }
 
 _MODEL_FALLBACK_CHAIN = ("eleven_v4", "eleven_v4_turbo", "eleven_v3", "eleven_flash_v2_5", "eleven_multilingual_v2")
@@ -127,28 +165,36 @@ _SINGLE_MAP: dict[str, str] = {
 }
 
 GEMINI_VOICES: list[tuple[str, str]] = [
-    ("Leda", "Mayin, samimiy va jonli qiz"),
-    ("Aoede", "Quvnoq, tiniq va dadil qiz"),
+    ("Despina", "Xotirjam, tabiiy telefon ovozi"),
+    ("Aoede", "Tiniq va iliq qiz ovozi"),
+    ("Leda", "Mayin va samimiy qiz"),
     ("Kore", "Iliq va ishonchli qiz"),
     ("Zephyr", "Yengil va sho'x qiz"),
 ]
 
+KOTIB_VOICES: list[tuple[str, str]] = [
+    ("Laylo", "Toshkentlik jonli qiz ovozi"),
+    ("Dilnoza", "Mayin o'zbek qizi"),
+    ("Malika", "Tiniq o'zbek qizi"),
+    ("Madina", "Iliq o'zbek qizi"),
+    ("Nilufar", "Quvnoq o'zbek qizi"),
+]
+
 MOOD_VOCAL_DIRECTIONS: dict[str, str] = {
-    "playful": "playful, bubbly, light teasing warmth with lively pitch rises",
-    "flirty": "warm, close-mic conversational tone, soft dynamic contrast and gentle pauses",
-    "warm": "caring, relaxed, soft reassuring warmth",
-    "confident": "upbeat, assured, crisp and expressive",
-    "battle": "energetic, bold, spirited and focused",
-    "annoyed": "slightly pouting, playful mock-grumpy sighing tone",
+    "playful": "calm, casual, relaxed Tashkent phone voice; NO acting, NO bubbly announcer pitch jumps, steady syllable-timed Uzbek cadence",
+    "flirty": "soft, relaxed, unhurried late-evening Tashkent phone voice; NO acting, NO theatrical pauses, quiet everyday warmth",
+    "warm": "gentle, natural, reassuring everyday Tashkent phone voice; NO announcer diction, calm steady tone",
+    "confident": "calm, relaxed, naturally assured Tashkent conversational voice; NO theatrical projection",
+    "battle": "focused, steady, direct everyday Tashkent voice; NO shouting or cartoon acting",
+    "annoyed": "mildly flat, unbothered, slightly dry casual Tashkent voice; NO exaggerated cartoon pouting",
 }
 
-# Warm, fast smartphone-mic DSP chain (preserves initial breath & whisper dynamics; no heavy dynaudnorm)
+# Telephone-acoustics DSP chain: rolls off synthetic >7.6kHz harmonics and avoids heavy dynaudnorm
 _MIC_FILTER_CHAIN = (
-    "highpass=f=75,lowpass=f=14500,"
-    "equalizer=f=210:width_type=o:width=1.2:g=1.2,"
-    "equalizer=f=3400:width_type=o:width=1.5:g=1.0,"
-    "acompressor=threshold=-14dB:ratio=1.8:attack=25:release=260:makeup=1.5dB,"
-    "alimiter=limit=0.93"
+    "highpass=f=85,lowpass=f=7600,"
+    "equalizer=f=200:width_type=o:width=1.2:g=1.2,"
+    "acompressor=threshold=-16dB:ratio=1.6:attack=25:release=250:makeup=1.0dB,"
+    "alimiter=limit=0.92"
 )
 
 
@@ -165,6 +211,16 @@ def _resolve_ffmpeg_bin() -> str | None:
 
 
 _FFMPEG_BIN: str | None = _resolve_ffmpeg_bin()
+
+
+def to_tashkent_spoken(text: str) -> str:
+    """Convert formal/literary Uzbek forms to natural colloquial Tashkent spoken morphology."""
+    out = _APOSTROPHE_RE.sub("'", text)
+    for pattern, repl in _TASHKENT_WHOLE_SWAPS:
+        out = pattern.sub(repl, out)
+    for pattern, repl in _TASHKENT_SUFFIX_SWAPS:
+        out = pattern.sub(repl, out)
+    return out
 
 
 def make_voice_cache_key(provider: str, voice: str, mood: str, text: str) -> str:
@@ -209,6 +265,7 @@ def _clean_text_segment(segment: str) -> str:
     cleaned = _EMOJI_RE.sub(" ", cleaned)
     cleaned = _APOSTROPHE_RE.sub("'", cleaned)
     cleaned = _ELONGATED_RE.sub(r"\1\1", cleaned)
+    cleaned = to_tashkent_spoken(cleaned)
     cleaned = _apply_lore_phonetics(cleaned)
 
     words: list[str] = []
@@ -232,8 +289,35 @@ def _clean_text_segment(segment: str) -> str:
     return _latin_to_cyrillic_uz(normalized)
 
 
-def _prepare_uzbek_for_tts(text: str, strip_tags: bool = False) -> str:
-    """Prepare Uzbek text for ElevenLabs: optionally strip tags, convert speech to Uzbek Cyrillic."""
+def _clean_uzbek_latin_for_speech(text: str) -> str:
+    """Clean text and apply colloquial Tashkent spoken Uzbek forms while keeping Latin script."""
+    seg = _AUDIO_TAG_TOKEN_RE.sub(" ", text)
+    seg = _URL_RE.sub("", seg)
+    seg = seg.replace("~", "...")
+    seg = _MARKDOWN_RE.sub("", seg)
+    seg = _EMOJI_RE.sub(" ", seg)
+    seg = _APOSTROPHE_RE.sub("'", seg)
+    seg = _ELONGATED_RE.sub(r"\1\1", seg)
+    seg = to_tashkent_spoken(seg)
+    seg = _apply_lore_phonetics(seg)
+    words: list[str] = []
+    for token in seg.split():
+        prefix = ""
+        suffix = ""
+        core = token
+        while core and not core[0].isalnum() and core[0] != "'":
+            prefix += core[0]
+            core = core[1:]
+        while core and not core[-1].isalnum() and core[-1] != "'":
+            suffix = core[-1] + suffix
+            core = core[:-1]
+        replacement = _UZ_ABBREVIATIONS.get(core.lower())
+        words.append(f"{prefix}{replacement}{suffix}" if replacement else token)
+    return _SPACE_RE.sub(" ", " ".join(words)).strip()
+
+
+def _prepare_uzbek_for_tts(text: str, strip_tags: bool = True) -> str:
+    """Prepare Uzbek text for ElevenLabs: strip robotic audio tags by default and convert to Uzbek Cyrillic."""
     parts = _AUDIO_TAG_TOKEN_RE.split(text)
     processed: list[str] = []
     for part in parts:
@@ -250,7 +334,7 @@ def _prepare_uzbek_for_tts(text: str, strip_tags: bool = False) -> str:
 
 
 def _pcm_to_ogg_opus(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes | None:
-    """Encode 16-bit mono PCM bytes to Telegram OGG Opus with fast warm smartphone-mic DSP."""
+    """Encode 16-bit mono PCM bytes to Telegram OGG Opus with fast telephone-acoustics DSP."""
     ffmpeg_bin = _FFMPEG_BIN or _resolve_ffmpeg_bin()
     if not ffmpeg_bin:
         logger.warning("ffmpeg binary not found; cannot encode OGG Opus")
@@ -303,6 +387,61 @@ def _pcm_to_ogg_opus(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes | None
     return None
 
 
+def _audio_bytes_to_ogg_opus(audio_bytes: bytes) -> bytes | None:
+    """Pass through OGG Opus bytes or transcode WAV/MP3/AAC bytes via ffmpeg telephone DSP chain."""
+    if not audio_bytes:
+        return None
+    if audio_bytes.startswith(b"OggS"):
+        return audio_bytes
+
+    ffmpeg_bin = _FFMPEG_BIN or _resolve_ffmpeg_bin()
+    if not ffmpeg_bin:
+        logger.warning("ffmpeg binary not found; cannot transcode audio to OGG Opus")
+        return None
+
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                "pipe:0",
+                "-ac",
+                "1",
+                "-af",
+                _MIC_FILTER_CHAIN,
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "32k",
+                "-vbr",
+                "on",
+                "-compression_level",
+                "3",
+                "-application",
+                "audio",
+                "-threads",
+                "1",
+                "-f",
+                "ogg",
+                "pipe:1",
+            ],
+            input=audio_bytes,
+            capture_output=True,
+            timeout=15,
+        )
+        if proc.returncode == 0 and proc.stdout.startswith(b"OggS"):
+            return proc.stdout
+        logger.warning(
+            "ffmpeg audio transcode failed (rc=%s): %s",
+            proc.returncode,
+            proc.stderr.decode("utf-8", errors="ignore")[:250],
+        )
+    except Exception as err:
+        logger.warning("ffmpeg audio transcode exception (%s)", err)
+    return None
+
+
 class ElevenLabsTTS:
     """Persistent HTTP/2 ElevenLabs REST API client outputting Telegram OGG Opus audio."""
 
@@ -330,7 +469,7 @@ class ElevenLabsTTS:
         text: str,
         voice_id: str,
         model_id: str,
-        voice_settings: dict[str, float],
+        voice_settings: dict[str, Any],
     ) -> tuple[bytes | None, int | None]:
         url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=opus_48000_64"
         payload: dict[str, Any] = {
@@ -379,8 +518,7 @@ class ElevenLabsTTS:
 
         models_to_try = [self.model_id] + [m for m in _MODEL_FALLBACK_CHAIN if m != self.model_id]
         for model in models_to_try:
-            strip_tags = model in _TAGS_UNSUPPORTED_MODELS
-            speech_text = _prepare_uzbek_for_tts(text, strip_tags=strip_tags)
+            speech_text = _prepare_uzbek_for_tts(text, strip_tags=True)
             if not speech_text:
                 return None
             audio, status = self._call_tts(speech_text, vid, model, voice_settings)
@@ -418,16 +556,136 @@ class ElevenLabsTTS:
         return result
 
 
+class KotibTTS:
+    """Kotib AI native Uzbek TTS REST client (e.g. Laylo, Dilnoza, Malika)."""
+
+    def __init__(self, api_key: str, default_voice: str = "Laylo") -> None:
+        self.api_key = api_key.strip()
+        self.default_voice = default_voice.strip() or "Laylo"
+        self._client = httpx.Client(
+            http2=True,
+            timeout=httpx.Timeout(connect=3.5, read=12.0, write=5.0, pool=3.5),
+            limits=httpx.Limits(keepalive_expiry=20.0),
+        )
+
+    def close(self) -> None:
+        """Close the persistent HTTP client."""
+        self._client.close()
+
+    def synthesize(
+        self,
+        text: str,
+        voice: str | None = None,
+        mood: str = "playful",
+    ) -> bytes | None:
+        """Synthesize colloquial Uzbek speech via Kotib AI and convert to OGG Opus."""
+        if not self.api_key:
+            return None
+        speech_text = _clean_uzbek_latin_for_speech(text)
+        if not speech_text:
+            return None
+
+        voice_name = (voice or self.default_voice).strip() or self.default_voice
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "text": speech_text,
+            "voice": voice_name,
+            "language": "uz",
+        }
+        try:
+            resp = self._client.post("https://developer.kotib.ai/api/v1/tts", json=payload, headers=headers)
+            if resp.status_code != 200:
+                logger.warning("KotibTTS HTTP %s: %s", resp.status_code, resp.text[:200])
+                return None
+            ctype = resp.headers.get("content-type", "").lower()
+            raw_audio: bytes | None = None
+            if "application/json" in ctype:
+                data = resp.json()
+                audio_url = str(data.get("audio_url") or data.get("url") or "").strip()
+                if audio_url:
+                    dl = self._client.get(audio_url)
+                    if dl.status_code == 200:
+                        raw_audio = dl.content
+            else:
+                raw_audio = resp.content
+            return _audio_bytes_to_ogg_opus(raw_audio) if raw_audio else None
+        except Exception as err:
+            logger.warning("KotibTTS failed: %s", err)
+            return None
+
+    def list_voices(self) -> list[dict[str, str]]:
+        """Return curated Kotib AI female Uzbek voices."""
+        return [
+            {"voice_id": name, "name": f"{name} — {desc}", "gender": "female"}
+            for name, desc in KOTIB_VOICES
+        ]
+
+
+class FishAudioTTS:
+    """Fish Audio (OpenAudio S1) REST client supporting zero-shot Uzbek voice clones."""
+
+    def __init__(self, api_key: str, default_voice_id: str = "") -> None:
+        self.api_key = api_key.strip()
+        self.default_voice_id = default_voice_id.strip()
+        self._client = httpx.Client(
+            http2=True,
+            timeout=httpx.Timeout(connect=3.5, read=12.0, write=5.0, pool=3.5),
+            limits=httpx.Limits(keepalive_expiry=20.0),
+        )
+
+    def close(self) -> None:
+        """Close the persistent HTTP client."""
+        self._client.close()
+
+    def synthesize(
+        self,
+        text: str,
+        voice_id: str | None = None,
+        mood: str = "playful",
+    ) -> bytes | None:
+        """Synthesize natural Uzbek speech via Fish Audio S1 and return OGG Opus bytes."""
+        if not self.api_key:
+            return None
+        speech_text = _clean_uzbek_latin_for_speech(text)
+        if not speech_text:
+            return None
+
+        vid = (voice_id or self.default_voice_id).strip()
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "model": "s1",
+        }
+        payload: dict[str, Any] = {
+            "text": speech_text,
+            "format": "opus",
+        }
+        if vid:
+            payload["reference_id"] = vid
+        try:
+            resp = self._client.post("https://api.fish.audio/v1/tts", json=payload, headers=headers)
+            if resp.status_code != 200:
+                logger.warning("FishAudioTTS HTTP %s: %s", resp.status_code, resp.text[:200])
+                return None
+            return _audio_bytes_to_ogg_opus(resp.content)
+        except Exception as err:
+            logger.warning("FishAudioTTS failed: %s", err)
+            return None
+
+
 class GeminiTTS:
-    """Persistent HTTP/2 Google Gemini 2.5 Flash TTS with Circuit Breaker and safe Director's Notes."""
+    """Persistent HTTP/2 Google Gemini 2.5 Flash TTS with Circuit Breaker & Anti-Acting Phone Voice."""
 
     def __init__(
         self,
         api_key: str,
-        default_voice: str = "Leda",
+        default_voice: str = "Despina",
     ) -> None:
         self.api_key = api_key.strip()
-        self.default_voice = default_voice.strip() or "Leda"
+        self.default_voice = default_voice.strip() or "Despina"
         self._cooldown_until: float = 0.0
         self._client = httpx.Client(
             http2=True,
@@ -448,37 +706,21 @@ class GeminiTTS:
         energy_note: str = "",
         tension: float = 0.0,
     ) -> str:
-        """Build compact, safety-safe 4-block Director's Notes preserving inline tags in TRANSCRIPT."""
-        parts = _AUDIO_TAG_TOKEN_RE.split(text)
-        cleaned_parts: list[str] = []
-        for part in parts:
-            if not part:
-                continue
-            if _AUDIO_TAG_TOKEN_RE.fullmatch(part):
-                cleaned_parts.append(part.lower())
-            else:
-                seg = _URL_RE.sub("", part)
-                seg = seg.replace("~", "...")
-                seg = _MARKDOWN_RE.sub("", seg)
-                seg = _EMOJI_RE.sub(" ", seg)
-                seg = _APOSTROPHE_RE.sub("'", seg)
-                seg = _ELONGATED_RE.sub(r"\1\1", seg)
-                for pat, sw in _GEMINI_PHONETIC_SWAPS:
-                    seg = pat.sub(sw, seg)
-                seg = _apply_lore_phonetics(seg)
-                seg = seg.replace("o'", "oʻ").replace("O'", "Oʻ").replace("g'", "gʻ").replace("G'", "Gʻ")
-                seg = _SPACE_RE.sub(" ", seg).strip()
-                if seg:
-                    cleaned_parts.append(seg)
-
-        transcript = _SPACE_RE.sub(" ", " ".join(cleaned_parts)).strip()
+        """Build Anti-Acting Director's Notes preserving Tashkent spoken Uzbek and stripping cartoon tags."""
+        transcript = _clean_uzbek_latin_for_speech(text)
+        transcript = (
+            transcript.replace("o'", "oʻ")
+            .replace("O'", "Oʻ")
+            .replace("g'", "gʻ")
+            .replace("G'", "Gʻ")
+        )
         if len(transcript) > 240:
             transcript = transcript[:240].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
 
         mood_dir = MOOD_VOCAL_DIRECTIONS.get(mood, MOOD_VOCAL_DIRECTIONS["playful"])
         extra_dyn = []
         if tension >= 0.35:
-            extra_dyn.append("slight playful pouting edge")
+            extra_dyn.append("mild dry pouting edge")
         if energy_note:
             extra_dyn.append(energy_note)
         dyn_suffix = f" ({'; '.join(extra_dyn)})" if extra_dyn else ""
@@ -486,12 +728,12 @@ class GeminiTTS:
         return (
             "Direction metadata only — speak ONLY #### TRANSCRIPT aloud.\n\n"
             "# AUDIO PROFILE\n"
-            "Jishuka, 21yo Tashkent Uzbek woman. Natural warm voice, never robotic.\n\n"
+            "Jishuka, 21yo Tashkent Uzbek woman. Quiet, natural phone voice — never an actress, announcer, or cartoon character.\n\n"
             "## THE SCENE\n"
-            f"Recording a quick personal Telegram voice note for {target_name}.\n\n"
+            f"Sending a quick casual Telegram voice message on her phone to {target_name}.\n\n"
             "### DIRECTOR'S NOTES\n"
-            "- Colloquial Tashkent Uzbek phonetics (deep q, gʻ, soft oʻ).\n"
-            f"- {mood_dir}{dyn_suffix}; natural pauses, pitch rises, subtle breath.\n\n"
+            "- Native colloquial Tashkent Uzbek phonetics: deep uvular q and gʻ, rounded oʻ, steady syllable-timed Uzbek rhythm without English stress-timed pitch jumps.\n"
+            f"- Delivery: {mood_dir}{dyn_suffix}. Keep pitch natural and relaxed; NO acting, NO exaggerated excitement or fake giggles.\n\n"
             "#### TRANSCRIPT\n"
             f"{transcript}"
         )
@@ -506,16 +748,14 @@ class GeminiTTS:
         energy_note: str = "",
         tension: float = 0.0,
     ) -> bytes | None:
-        """Synthesize expressive Uzbek speech via Gemini 2.5 Flash TTS as OGG Opus bytes."""
+        """Synthesize colloquial Uzbek speech via Gemini 2.5 Flash TTS as OGG Opus bytes."""
         if not self.api_key:
             return None
         if time.monotonic() < self._cooldown_until:
             logger.info("GeminiTTS in cooldown; skipping directly to fallback")
             return None
 
-        stripped = _AUDIO_TAG_TOKEN_RE.sub("", text)
-        stripped = _EMOJI_RE.sub("", stripped)
-        stripped = _MARKDOWN_RE.sub("", stripped).strip()
+        stripped = _clean_uzbek_latin_for_speech(text)
         if not stripped:
             return None
 

@@ -263,6 +263,12 @@ class MemoryStore:
             ]
             for stmt in stmts:
                 self._exec(stmt)
+            try:
+                self._exec(
+                    "CREATE INDEX IF NOT EXISTS idx_messages_text_fts ON messages USING GIN (to_tsvector('simple', text))"
+                )
+            except Exception as err:
+                logger.warning("PostgreSQL FTS index creation skipped (%s)", err)
         else:
             with self._lock:
                 with self._conn:
@@ -764,6 +770,95 @@ class MemoryStore:
         """Return counts of saved stickers per tag."""
         rows = self._fetchall("SELECT tag, COUNT(*) AS cnt FROM stickers GROUP BY tag ORDER BY tag ASC")
         return {str(r["tag"]): int(r["cnt"]) for r in rows}
+
+    def search_messages(
+        self,
+        query: str,
+        user_id: int | None = None,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Full-Text Search (PostgreSQL GIN/ILIKE fallback, SQLite LIKE) across conversation history."""
+        cleaned = query.strip()
+        if not cleaned:
+            return []
+        safe_limit = max(1, min(int(limit), 50))
+        if self.is_postgres:
+            if user_id is not None:
+                rows = self._fetchall(
+                    "SELECT id, user_id, chat_id, role, text, intent, created_at FROM messages "
+                    "WHERE user_id = ? AND to_tsvector('simple', text) @@ plainto_tsquery('simple', ?) "
+                    "ORDER BY id DESC LIMIT ?",
+                    (user_id, cleaned, safe_limit),
+                )
+                if not rows:
+                    rows = self._fetchall(
+                        "SELECT id, user_id, chat_id, role, text, intent, created_at FROM messages "
+                        "WHERE user_id = ? AND text ILIKE ? ORDER BY id DESC LIMIT ?",
+                        (user_id, f"%{cleaned}%", safe_limit),
+                    )
+            else:
+                rows = self._fetchall(
+                    "SELECT id, user_id, chat_id, role, text, intent, created_at FROM messages "
+                    "WHERE to_tsvector('simple', text) @@ plainto_tsquery('simple', ?) "
+                    "ORDER BY id DESC LIMIT ?",
+                    (cleaned, safe_limit),
+                )
+                if not rows:
+                    rows = self._fetchall(
+                        "SELECT id, user_id, chat_id, role, text, intent, created_at FROM messages "
+                        "WHERE text ILIKE ? ORDER BY id DESC LIMIT ?",
+                        (f"%{cleaned}%", safe_limit),
+                    )
+            return rows
+
+        if user_id is not None:
+            return self._fetchall(
+                "SELECT id, user_id, chat_id, role, text, intent, created_at FROM messages "
+                "WHERE user_id = ? AND LOWER(text) LIKE LOWER(?) ORDER BY id DESC LIMIT ?",
+                (user_id, f"%{cleaned}%", safe_limit),
+            )
+        return self._fetchall(
+            "SELECT id, user_id, chat_id, role, text, intent, created_at FROM messages "
+            "WHERE LOWER(text) LIKE LOWER(?) ORDER BY id DESC LIMIT ?",
+            (f"%{cleaned}%", safe_limit),
+        )
+
+    def list_users_overview(self, limit: int = 30) -> list[dict[str, Any]]:
+        """Return recent user profiles for the Web Admin Dashboard."""
+        safe_limit = max(1, min(int(limit), 100))
+        return self._fetchall(
+            """
+            SELECT user_id, tg_name, custom_name, affinity, mood,
+                   COALESCE(valence, 0.3) AS valence,
+                   COALESCE(tension, 0.0) AS tension,
+                   COALESCE(message_count, 0) AS message_count,
+                   summary, last_user_msg_at, updated_at
+            FROM users
+            ORDER BY updated_at DESC
+            LIMIT ?
+            """,
+            (safe_limit,),
+        )
+
+    def get_user_detail(self, user_id: int) -> dict[str, Any]:
+        """Return full user profile, facts, episodic memories, shared lore, and recent messages."""
+        with self._lock:
+            user = self._fetchone("SELECT * FROM users WHERE user_id = ?", (user_id,))
+            facts = self.get_facts(user_id)
+            episodic = self.get_active_episodic_memories(user_id, limit=15)
+            lore = self._fetchall(
+                "SELECT id, trigger_keywords, lore_text, last_used_at, use_count, created_at "
+                "FROM shared_lore WHERE user_id = ? ORDER BY id DESC LIMIT 15",
+                (user_id,),
+            )
+            messages = self.get_recent_messages(user_id, limit=30, chat_id=None)
+            return {
+                "user": user,
+                "facts": facts,
+                "episodic": episodic,
+                "shared_lore": lore,
+                "messages": messages,
+            }
 
     def reset_user(self, user_id: int) -> None:
         """Clear a user's facts, episodic memories, shared lore, message history, and reset profile metrics."""

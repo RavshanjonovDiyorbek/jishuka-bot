@@ -24,10 +24,19 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 from aiohttp import web
 
 from ai_engine import JishukaEngine
+from ai_engine.dashboard import get_dashboard_token, register_dashboard_routes
 from ai_engine.engine import ReplyResult
 from ai_engine.knowledge import MOODS
 from ai_engine.proactive import ProactiveEngine
-from ai_engine.tts import GEMINI_VOICES, ElevenLabsTTS, GeminiTTS, make_voice_cache_key
+from ai_engine.tts import (
+    GEMINI_VOICES,
+    KOTIB_VOICES,
+    ElevenLabsTTS,
+    FishAudioTTS,
+    GeminiTTS,
+    KotibTTS,
+    make_voice_cache_key,
+)
 from config import load_config
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -103,9 +112,19 @@ def _is_voice_enabled(engine: JishukaEngine, has_tts: bool) -> bool:
 
 def _format_stats_text(engine: JishukaEngine, has_tts: bool, default_provider: str, default_voice_mode: str) -> str:
     stats = engine.get_stats()
-    ai_mode = f"Gemini ({engine.gemini.model})" if engine.gemini else "Lokal NLP"
+    if engine.gemini:
+        kp = engine.gemini.key_pool_stats()
+        ai_mode = f"Gemini ({engine.gemini.model}, Keys: {kp['healthy']}/{kp['total']})"
+    else:
+        ai_mode = "Lokal NLP"
     provider = engine.get_setting("tts_provider", default_provider)
-    provider_label = "Gemini TTS" if provider == "gemini" else "ElevenLabs v4"
+    provider_labels = {
+        "gemini": "Gemini TTS",
+        "elevenlabs": "ElevenLabs v4",
+        "kotib": "Kotib AI (Laylo)",
+        "fish": "Fish Audio S1",
+    }
+    provider_label = provider_labels.get(provider, provider)
     voice_mode = engine.get_setting("voice_mode", default_voice_mode)
     voice_state = f"Yoqilgan ({provider_label}, rejim: {voice_mode})" if _is_voice_enabled(engine, has_tts) else "O'chirilgan"
     return (
@@ -160,6 +179,7 @@ async def main() -> None:
         database_url=cfg.database_url,
         owner_ids=cfg.admin_ids,
         timezone=cfg.timezone,
+        gemini_api_keys=cfg.gemini_api_keys,
     )
     gemini_tts = GeminiTTS(cfg.gemini_api_key, cfg.gemini_tts_voice) if cfg.gemini_api_key else None
     eleven_tts = (
@@ -167,12 +187,17 @@ async def main() -> None:
         if cfg.elevenlabs_api_key
         else None
     )
-    has_tts = (gemini_tts is not None) or (eleven_tts is not None)
+    kotib_tts = KotibTTS(cfg.kotib_api_key, cfg.kotib_voice) if cfg.kotib_api_key else None
+    fish_tts = FishAudioTTS(cfg.fish_api_key, cfg.fish_voice_id) if cfg.fish_api_key else None
+    has_tts = any(p is not None for p in (gemini_tts, eleven_tts, kotib_tts, fish_tts))
     gemini_voice_names = {name.lower(): name for name, _ in GEMINI_VOICES}
+    kotib_voice_names = {name.lower(): name for name, _ in KOTIB_VOICES}
 
     bot = Bot(token=cfg.bot_token)
     dp = Dispatcher()
-    proactive = ProactiveEngine(engine, bot, gemini_tts, eleven_tts, cfg)
+    proactive = ProactiveEngine(
+        engine, bot, gemini_tts, eleven_tts, cfg, kotib_tts=kotib_tts, fish_tts=fish_tts
+    )
 
     bot_me = await bot.get_me()
     bot_id = bot_me.id
@@ -193,6 +218,42 @@ async def main() -> None:
             await asyncio.sleep(0.9)
             await message.answer(bubbles[1])
 
+    async def _synthesize_voice(result: ReplyResult, provider: str) -> bytes | None:
+        g_voice = engine.get_setting("gemini_voice", "") or cfg.gemini_tts_voice
+        e_voice = engine.get_setting("voice_id", "") or cfg.elevenlabs_voice_id
+        k_voice = engine.get_setting("kotib_voice", "") or cfg.kotib_voice
+        f_voice = engine.get_setting("fish_voice_id", "") or cfg.fish_voice_id
+
+        order = [provider] + [p for p in ("kotib", "fish", "elevenlabs", "gemini") if p != provider]
+        for prov in order:
+            audio: bytes | None = None
+            if prov == "kotib" and kotib_tts is not None:
+                audio = await asyncio.to_thread(
+                    kotib_tts.synthesize, result.voice_script, k_voice, result.mood
+                )
+            elif prov == "fish" and fish_tts is not None:
+                audio = await asyncio.to_thread(
+                    fish_tts.synthesize, result.voice_script, f_voice, result.mood
+                )
+            elif prov == "elevenlabs" and eleven_tts is not None:
+                audio = await asyncio.to_thread(
+                    eleven_tts.synthesize, result.voice_script, e_voice, result.mood
+                )
+            elif prov == "gemini" and gemini_tts is not None:
+                audio = await asyncio.to_thread(
+                    gemini_tts.synthesize,
+                    result.voice_script,
+                    g_voice,
+                    result.mood,
+                    result.is_owner,
+                    result.user_name,
+                    result.energy_note,
+                    result.tension,
+                )
+            if audio:
+                return audio
+        return None
+
     async def _send_jishuka_reply(message: Message, result: ReplyResult, is_group: bool) -> None:
         if result.reaction:
             with suppress(Exception):
@@ -208,7 +269,15 @@ async def main() -> None:
             provider = engine.get_setting("tts_provider", cfg.tts_provider)
             g_voice = engine.get_setting("gemini_voice", "") or cfg.gemini_tts_voice
             e_voice = engine.get_setting("voice_id", "") or cfg.elevenlabs_voice_id
-            active_voice = e_voice if provider == "elevenlabs" else g_voice
+            k_voice = engine.get_setting("kotib_voice", "") or cfg.kotib_voice
+            f_voice = engine.get_setting("fish_voice_id", "") or cfg.fish_voice_id
+            voice_by_prov = {
+                "elevenlabs": e_voice,
+                "gemini": g_voice,
+                "kotib": k_voice,
+                "fish": f_voice,
+            }
+            active_voice = voice_by_prov.get(provider, e_voice)
             cache_key = make_voice_cache_key(provider, active_voice, result.mood, result.voice_script)
 
             cached_fid = await asyncio.to_thread(engine.get_cached_voice, cache_key)
@@ -229,38 +298,7 @@ async def main() -> None:
                 )
                 audio_bytes: bytes | None = None
                 try:
-                    if provider == "elevenlabs":
-                        if eleven_tts is not None:
-                            audio_bytes = await asyncio.to_thread(
-                                eleven_tts.synthesize, result.voice_script, e_voice, result.mood
-                            )
-                        if audio_bytes is None and gemini_tts is not None:
-                            audio_bytes = await asyncio.to_thread(
-                                gemini_tts.synthesize,
-                                result.voice_script,
-                                g_voice,
-                                result.mood,
-                                result.is_owner,
-                                result.user_name,
-                                result.energy_note,
-                                result.tension,
-                            )
-                    else:
-                        if gemini_tts is not None:
-                            audio_bytes = await asyncio.to_thread(
-                                gemini_tts.synthesize,
-                                result.voice_script,
-                                g_voice,
-                                result.mood,
-                                result.is_owner,
-                                result.user_name,
-                                result.energy_note,
-                                result.tension,
-                            )
-                        if audio_bytes is None and eleven_tts is not None:
-                            audio_bytes = await asyncio.to_thread(
-                                eleven_tts.synthesize, result.voice_script, e_voice, result.mood
-                            )
+                    audio_bytes = await _synthesize_voice(result, provider)
                 finally:
                     stop_action.set()
                     with suppress(Exception):
@@ -376,6 +414,9 @@ async def main() -> None:
             "• `/voicemode auto|on|off` — Aqlli ovoz rejimi\n"
             "• `/voices` — Mavjud ovozlar ro'yxati\n"
             "• `/setvoice NOM_YOKI_ID` — Ovozni almashtirish\n"
+            "• `/draw tavsif` (`/rasm`) — AI rasm chizish yoki tahrirlash\n"
+            "• `/search so'z` (`/qidir`) — Xotiradan eski gaplarni topish\n"
+            "• `/dashboard` — Web Admin Panel havolasi\n"
             "• `/proactive` — O'zi birinchi yozishini yoqish/o'chirish\n"
             "• `/admin` — Admin boshqaruv paneli\n"
             "• `/addadmin ID` / `/deladmin ID` / `/admins` — Adminlar\n"
@@ -512,14 +553,23 @@ async def main() -> None:
         provider = engine.get_setting("tts_provider", cfg.tts_provider)
         active_gemini = engine.get_setting("gemini_voice", "") or cfg.gemini_tts_voice
         active_eleven = engine.get_setting("voice_id", "") or cfg.elevenlabs_voice_id
+        active_kotib = engine.get_setting("kotib_voice", "") or cfg.kotib_voice
+        active_fish = engine.get_setting("fish_voice_id", "") or cfg.fish_voice_id
 
         sections: list[str] = []
+        if kotib_tts is not None:
+            k_lines = []
+            for v in kotib_tts.list_voices():
+                mark = "✅ " if provider == "kotib" and v["voice_id"] == active_kotib else "• "
+                k_lines.append(f"{mark}**{v['name']}**\n  `kotib:{v['voice_id']}`")
+            sections.append("🇺🇿 **Kotib AI ovozlari (100% o'zbekcha):**\n" + "\n".join(k_lines))
+
         if gemini_tts is not None:
             g_lines = []
             for v in gemini_tts.list_voices():
                 mark = "✅ " if provider == "gemini" and v["voice_id"] == active_gemini else "• "
                 g_lines.append(f"{mark}**{v['name']}**\n  `{v['voice_id']}`")
-            sections.append("🎙️ **Gemini TTS ovozlari (tavsiya etilgan, tabiiy hissiyot):**\n" + "\n".join(g_lines))
+            sections.append("🎙️ **Gemini TTS ovozlari:**\n" + "\n".join(g_lines))
 
         if eleven_tts is not None:
             e_voices = await asyncio.to_thread(eleven_tts.list_voices, 10)
@@ -530,6 +580,12 @@ async def main() -> None:
                     gender = f" ({v['gender']})" if v["gender"] else ""
                     e_lines.append(f"{mark}**{v['name']}**{gender}\n  `{v['voice_id']}`")
                 sections.append("🎧 **ElevenLabs ovozlari:**\n" + "\n".join(e_lines))
+
+        if fish_tts is not None:
+            f_mark = "✅ " if provider == "fish" else "• "
+            sections.append(
+                f"🐟 **Fish Audio S1:**\n{f_mark}Faol Reference ID: `{active_fish or 'sozlanmagan'}` (`fish:ID`)"
+            )
 
         await message.answer(
             "\n\n".join(sections) + "\n\nAlmashtirish: `/setvoice OVOZ_NOMI_YOKI_ID`",
@@ -544,8 +600,20 @@ async def main() -> None:
         if not voice_arg or " " in voice_arg:
             await message.answer("Format: `/setvoice OVOZ_NOMI_YOKI_ID`\nAvval `/voices` orqali ko'ring.", parse_mode="Markdown")
             return
-        if voice_arg.lower() in gemini_voice_names:
-            canonical = gemini_voice_names[voice_arg.lower()]
+        lowered = voice_arg.lower()
+        if lowered.startswith("kotib:") or lowered in kotib_voice_names:
+            raw_k = voice_arg.split(":", 1)[1] if ":" in voice_arg else voice_arg
+            canonical = kotib_voice_names.get(raw_k.lower(), raw_k)
+            engine.set_setting("tts_provider", "kotib")
+            engine.set_setting("kotib_voice", canonical)
+            await message.answer(f"✅ Kotib AI ovozi tanlandi: **{canonical}** 🇺🇿", parse_mode="Markdown")
+        elif lowered.startswith("fish:"):
+            fid = voice_arg.split(":", 1)[1].strip()
+            engine.set_setting("tts_provider", "fish")
+            engine.set_setting("fish_voice_id", fid)
+            await message.answer(f"✅ Fish Audio ovozi saqlandi: `{fid}` 🐟", parse_mode="Markdown")
+        elif lowered in gemini_voice_names:
+            canonical = gemini_voice_names[lowered]
             engine.set_setting("tts_provider", "gemini")
             engine.set_setting("gemini_voice", canonical)
             await message.answer(f"✅ Gemini TTS ovozi tanlandi: **{canonical}** 🎙️", parse_mode="Markdown")
@@ -755,6 +823,79 @@ async def main() -> None:
         await asyncio.to_thread(engine.reset, message.from_user.id)
         await message.answer("Xotiram tozalandi! Qani, boshidan tanishamiz — salom! 🏹")
 
+    async def _run_draw_command(message: Message, prompt_text: str, ref_photo_obj: Any = None) -> None:
+        if not prompt_text.strip():
+            await message.answer("Format: `/draw quyosh botayotgan Toshkent` (yoki rasmga reply qilib `/draw anime uslubida qil`) 🎨", parse_mode="Markdown")
+            return
+        stop_upload = asyncio.Event()
+        upload_task = asyncio.create_task(
+            _keep_chat_action(bot, message.chat.id, ChatAction.UPLOAD_PHOTO, stop_upload)
+        )
+        try:
+            ref_bytes: bytes | None = None
+            if ref_photo_obj is not None:
+                buf = io.BytesIO()
+                await bot.download(ref_photo_obj, destination=buf)
+                ref_bytes = buf.getvalue()
+            img_bytes, cap = await asyncio.to_thread(
+                engine.generate_image, prompt_text.strip(), ref_bytes, "image/jpeg"
+            )
+        finally:
+            stop_upload.set()
+            with suppress(Exception):
+                await upload_task
+
+        if img_bytes:
+            photo_file = BufferedInputFile(img_bytes, filename="jishuka_art.png")
+            await message.answer_photo(photo_file, caption=(cap[:900] if cap else "Mana, tayyor! 🎨"))
+        else:
+            await message.answer("Voy, hozir rasm chizib bo'lmadi — bir ozdan keyin qayta urinib ko'r-chi 🎨")
+
+    @dp.message(Command("draw", "rasm"))
+    async def cmd_draw(message: Message) -> None:
+        if not await _check_access(message, engine) or not message.text:
+            return
+        prompt_text = message.text.partition(" ")[2].strip()
+        ref_photo = (
+            message.reply_to_message.photo[-1]
+            if message.reply_to_message and message.reply_to_message.photo
+            else None
+        )
+        await _run_draw_command(message, prompt_text, ref_photo)
+
+    @dp.message(Command("search", "qidir"))
+    async def cmd_search(message: Message) -> None:
+        if not await _check_access(message, engine) or not message.from_user or not message.text:
+            return
+        query = message.text.partition(" ")[2].strip()
+        if not query:
+            await message.answer("Format: `/search kalit so'z` (eski gaplardan qidirish)", parse_mode="Markdown")
+            return
+        hits = await asyncio.to_thread(engine.search_memory, query, message.from_user.id, 8)
+        if not hits:
+            await message.answer(f"`{query}` bo'yicha eski suhbatlarda hech narsa topilmadi 🔍", parse_mode="Markdown")
+            return
+        lines = []
+        for h in hits:
+            dt = str(h.get("created_at") or "")[:16].replace("T", " ")
+            who = "Sen" if h.get("role") == "user" else "Jishuka"
+            snippet = str(h.get("text") or "").replace("\n", " ")[:120]
+            lines.append(f"• `{dt}` **{who}:** {snippet}")
+        await message.answer("🔍 **Xotiradan topilganlar:**\n\n" + "\n".join(lines), parse_mode="Markdown")
+
+    @dp.message(Command("dashboard"))
+    async def cmd_dashboard(message: Message) -> None:
+        if not await _check_access(message, engine):
+            return
+        dash_token = get_dashboard_token(cfg)
+        base_url = cfg.webhook_url or f"http://localhost:{cfg.port or 10000}"
+        full_url = f"{base_url}/dashboard?token={dash_token}"
+        await message.answer(
+            f"📊 **Jishuka Web Admin Dashboard:**\n\n{full_url}\n\n"
+            "_(Bu havolani faqat o'zing ishlat — ichida kirish tokeni bor 🔒)_",
+            parse_mode="Markdown",
+        )
+
     @dp.message(F.new_chat_members)
     async def handle_new_members(message: Message) -> None:
         if not message.from_user or not await asyncio.to_thread(engine.is_admin, message.from_user.id):
@@ -773,6 +914,11 @@ async def main() -> None:
     async def handle_photo(message: Message) -> None:
         if not await _check_access(message, engine) or not message.from_user or not message.photo:
             return
+        caption = (message.caption or "").strip()
+        if caption.lower().startswith(("/draw ", "/rasm ")):
+            draw_prompt = caption.partition(" ")[2].strip()
+            await _run_draw_command(message, draw_prompt, message.photo[-1])
+            return
         if not _should_reply_in_group(message, bot_id, bot_username):
             return
         stop_typing = asyncio.Event()
@@ -783,7 +929,6 @@ async def main() -> None:
             buf = io.BytesIO()
             await bot.download(message.photo[-1], destination=buf)
             tg_name = message.from_user.first_name or "Do'stim"
-            caption = message.caption or ""
             is_group = _is_group_chat(message)
             voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
             result = await asyncio.to_thread(
@@ -792,6 +937,115 @@ async def main() -> None:
                 tg_name,
                 buf.getvalue(),
                 "image/jpeg",
+                caption,
+                message.chat.id,
+                is_group,
+                voice_mode,
+            )
+        finally:
+            stop_typing.set()
+            with suppress(Exception):
+                await typing_task
+        await _send_jishuka_reply(message, result, is_group)
+
+    @dp.message(F.document)
+    async def handle_document(message: Message) -> None:
+        if not await _check_access(message, engine) or not message.from_user or not message.document:
+            return
+        if not _should_reply_in_group(message, bot_id, bot_username):
+            return
+        doc = message.document
+        fname = (doc.file_name or "fayl").strip()
+        mime = (doc.mime_type or "").lower()
+        fsize = doc.file_size or 0
+        text_exts = (".py", ".js", ".ts", ".json", ".txt", ".md", ".csv", ".html", ".css", ".sql", ".xml")
+        is_pdf = mime == "application/pdf" or fname.lower().endswith(".pdf")
+        is_text_file = mime.startswith("text/") or fname.lower().endswith(text_exts)
+
+        if not is_pdf and not is_text_file:
+            await message.answer("Hozircha faqat PDF va matn/kod fayllarini (.py, .txt, .json, .md...) o'qiy olaman 📄")
+            return
+        max_bytes = 10 * 1024 * 1024 if is_pdf else 2 * 1024 * 1024
+        if fsize > max_bytes:
+            await message.answer("Fayl biroz katta ekan — kichikroq fayl yubor-chi 😅")
+            return
+
+        stop_typing = asyncio.Event()
+        typing_task = asyncio.create_task(
+            _keep_chat_action(bot, message.chat.id, ChatAction.TYPING, stop_typing)
+        )
+        tg_name = message.from_user.first_name or "Do'stim"
+        is_group = _is_group_chat(message)
+        voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
+        caption = (message.caption or "").strip()
+        try:
+            buf = io.BytesIO()
+            await bot.download(doc, destination=buf)
+            raw_bytes = buf.getvalue()
+            if is_pdf:
+                result = await asyncio.to_thread(
+                    engine.reply_media_rich,
+                    message.from_user.id,
+                    tg_name,
+                    raw_bytes,
+                    "application/pdf",
+                    caption or f"Fayl: {fname}",
+                    message.chat.id,
+                    is_group,
+                    voice_mode,
+                )
+            else:
+                decoded = raw_bytes.decode("utf-8", errors="ignore")[:12000]
+                combined = (
+                    f"[Fayl: {fname}]\n{caption}\n\nFayl mazmuni:\n{decoded}".strip()
+                    if caption
+                    else f"[Fayl: {fname}]\nFayl mazmunini o'qib fikringni ayt:\n{decoded}"
+                )
+                result = await asyncio.to_thread(
+                    engine.reply_rich,
+                    message.from_user.id,
+                    tg_name,
+                    combined,
+                    message.chat.id,
+                    is_group,
+                    voice_mode,
+                )
+        finally:
+            stop_typing.set()
+            with suppress(Exception):
+                await typing_task
+        await _send_jishuka_reply(message, result, is_group)
+
+    @dp.message(F.video | F.video_note)
+    async def handle_video(message: Message) -> None:
+        if not await _check_access(message, engine) or not message.from_user:
+            return
+        if not _should_reply_in_group(message, bot_id, bot_username):
+            return
+        media_obj = message.video or message.video_note
+        if media_obj is None:
+            return
+        if (media_obj.file_size or 0) > 12 * 1024 * 1024:
+            await message.answer("Video biroz uzun/katta ekan (12 MB gacha video yuborsang ko'ra olaman) 🎬")
+            return
+
+        stop_typing = asyncio.Event()
+        typing_task = asyncio.create_task(
+            _keep_chat_action(bot, message.chat.id, ChatAction.TYPING, stop_typing)
+        )
+        tg_name = message.from_user.first_name or "Do'stim"
+        is_group = _is_group_chat(message)
+        voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
+        caption = (message.caption or "").strip()
+        try:
+            buf = io.BytesIO()
+            await bot.download(media_obj, destination=buf)
+            result = await asyncio.to_thread(
+                engine.reply_media_rich,
+                message.from_user.id,
+                tg_name,
+                buf.getvalue(),
+                "video/mp4",
                 caption,
                 message.chat.id,
                 is_group,
@@ -890,6 +1144,7 @@ async def main() -> None:
 
     app.router.add_get("/", handle_root)
     app.router.add_get("/ping", handle_ping)
+    register_dashboard_routes(app, engine, bot, cfg, has_tts)
 
     proactive_task = asyncio.create_task(proactive.run_loop(300))
     runner: web.AppRunner | None = None
@@ -944,6 +1199,10 @@ async def main() -> None:
             gemini_tts.close()
         if eleven_tts is not None:
             eleven_tts.close()
+        if kotib_tts is not None:
+            kotib_tts.close()
+        if fish_tts is not None:
+            fish_tts.close()
         engine.close()
         await bot.session.close()
 

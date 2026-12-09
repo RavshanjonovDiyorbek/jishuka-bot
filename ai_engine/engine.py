@@ -19,11 +19,30 @@ from ai_engine.knowledge import (
 )
 from ai_engine.memory import MemoryStore
 from ai_engine.nlp import TfidfIndex, analyze_sentiment, extract_facts, normalize_text
+from ai_engine.web_tools import extract_urls, fetch_url_context, needs_web_search
 
 logger = logging.getLogger("jishuka-engine")
 
 LEARNED_THRESHOLD = 0.42
 INTENT_THRESHOLD = 0.28
+
+_RECALL_CUES: tuple[str, ...] = (
+    "eslaysanmi",
+    "esingdami",
+    "oldin",
+    "o'tgan safar",
+    "otgan safar",
+    "avval",
+    "qachon",
+    "nima deganding",
+    "aytgan edim",
+    "gaplashgan",
+)
+
+_RECALL_STOPWORDS: set[str] = set(_RECALL_CUES) | {
+    "men", "man", "sen", "senga", "menga", "manga", "sanga", "biz", "nima", "haqida",
+    "edi", "edim", "bilan", "uchun", "yana", "mana", "o'sha", "osha", "bir", "bu",
+}
 
 
 @dataclass
@@ -63,16 +82,34 @@ class JishukaEngine:
         database_url: str = "",
         owner_ids: set[int] | None = None,
         timezone: str = "Asia/Tashkent",
+        gemini_api_keys: list[str] | tuple[str, ...] | None = None,
     ) -> None:
         self.memory = MemoryStore(db_path, database_url=database_url)
         self.index = TfidfIndex()
         self._learned_map: dict[str, str] = {}
         self.owner_ids: set[int] = set(owner_ids) if owner_ids else set()
         self.timezone = timezone
+        merged_keys: list[str] = []
+        for k in list(gemini_api_keys or ()) + ([gemini_api_key] if gemini_api_key.strip() else []):
+            ks = str(k).strip()
+            if ks and ks not in merged_keys:
+                merged_keys.append(ks)
         self.gemini: GeminiClient | None = (
-            GeminiClient(gemini_api_key, gemini_model) if gemini_api_key.strip() else None
+            GeminiClient(merged_keys, gemini_model) if merged_keys else None
         )
         self.rebuild_index()
+
+    def _needs_memory_recall(self, text: str) -> bool:
+        lowered = text.lower()
+        return any(cue in lowered for cue in _RECALL_CUES)
+
+    def _extract_recall_query(self, text: str) -> str:
+        tokens = [
+            tok
+            for tok in normalize_text(text).split()
+            if len(tok) >= 3 and tok not in _RECALL_STOPWORDS
+        ]
+        return " ".join(tokens[:4]) if tokens else normalize_text(text)[:60]
 
     def close(self) -> None:
         """Close storage and HTTP connections cleanly."""
@@ -314,6 +351,24 @@ class JishukaEngine:
             mood_label = str(MOODS.get(new_mood, MOODS["playful"])["label"])
             episodic_list = [str(row["event_text"]) for row in episodic_rows]
             summary = str(user.get("summary") or "")
+
+            web_context = ""
+            urls = extract_urls(text)
+            if urls:
+                fetched = fetch_url_context(urls[0])
+                if fetched:
+                    web_context = fetched
+
+            recalled_messages: list[str] = []
+            if self._needs_memory_recall(text):
+                recall_q = self._extract_recall_query(text)
+                if recall_q:
+                    hits = self.memory.search_messages(recall_q, user_id=user_id, limit=4)
+                    recalled_messages = [
+                        f"[{str(h.get('created_at', ''))[:10]}] {h.get('role')}: {str(h.get('text', ''))[:140]}"
+                        for h in hits
+                    ]
+
             system_prompt = build_system_prompt(
                 user_name=display_name,
                 rank=get_rank(new_affinity),
@@ -328,8 +383,14 @@ class JishukaEngine:
                 energy_note=energy_note,
                 shared_lore=shared_lore,
                 sticker_tags=sticker_tags,
+                recalled_messages=recalled_messages,
+                web_context=web_context,
             )
-            gemini_reply = self.gemini.generate_reply(system_prompt, history, text)
+            use_search = needs_web_search(text)
+            if use_search:
+                gemini_reply = self.gemini.generate_reply(system_prompt, history, text, use_google_search=True)
+            else:
+                gemini_reply = self.gemini.generate_reply(system_prompt, history, text)
             if gemini_reply:
                 parsed = parse_dual_reply(gemini_reply)
                 ai_mood = parsed["mood"]
@@ -489,7 +550,20 @@ class JishukaEngine:
         history = ctx["messages"]
         is_owner = user_id in self.owner_ids
         is_audio = media_mime.startswith("audio/")
-        media_tag = "[Ovozli xabar]" if is_audio else "[Rasm]"
+        is_video = media_mime.startswith("video/")
+        is_pdf = media_mime == "application/pdf"
+        if is_audio:
+            media_tag = "[Ovozli xabar]"
+            media_noun = "ovozli xabar"
+        elif is_video:
+            media_tag = "[Video]"
+            media_noun = "video"
+        elif is_pdf:
+            media_tag = "[Hujjat PDF]"
+            media_noun = "PDF hujjat"
+        else:
+            media_tag = "[Rasm]"
+            media_noun = "rasm"
         now_iso = _utc_now()
         next_count = int(user.get("message_count", 0)) + 1
 
@@ -528,13 +602,23 @@ class JishukaEngine:
 
         if caption.strip():
             prompt_text = (
-                f"Foydalanuvchi senga {'ovozli xabar' if is_audio else 'rasm'} yubordi va izoh qoldirdi: '{caption.strip()}'. "
+                f"Foydalanuvchi senga {media_noun} yubordi va izoh qoldirdi: '{caption.strip()}'. "
                 "Shunga Jishuka sifatida tabiiy javob ber va <media_note>...</media_note> qo'sh."
             )
         elif is_audio:
             prompt_text = (
                 "Foydalanuvchi senga ovozli xabar yubordi. Uni tinglab Jishuka sifatida tabiiy javob ber "
                 "va ovozda nima deyilganini 1 gapda <media_note>...</media_note> ichiga yoz."
+            )
+        elif is_video:
+            prompt_text = (
+                "Foydalanuvchi senga video yubordi. Videoni ko'rib Jishuka sifatida tabiiy izoh ber "
+                "va videoda nima bo'layotganini 1 gapda <media_note>...</media_note> ichiga yoz."
+            )
+        elif is_pdf:
+            prompt_text = (
+                "Foydalanuvchi senga PDF hujjat yubordi. Hujjatni o'qib Jishuka sifatida foydali va jonli javob ber "
+                "va hujjat mazmunini 1 gapda <media_note>...</media_note> ichiga yoz."
             )
         else:
             prompt_text = (
@@ -866,6 +950,42 @@ class JishukaEngine:
     def list_sticker_tags(self) -> dict[str, int]:
         """Return sticker counts per tag."""
         return self.memory.list_sticker_tags()
+
+    def search_memory(
+        self,
+        query: str,
+        user_id: int | None = None,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Search conversation history using Full-Text Search."""
+        return self.memory.search_messages(query, user_id=user_id, limit=limit)
+
+    def generate_image(
+        self,
+        prompt: str,
+        reference_bytes: bytes | None = None,
+        reference_mime: str = "image/jpeg",
+    ) -> tuple[bytes | None, str | None]:
+        """Generate or edit an image using Gemini native image output."""
+        if self.gemini is None:
+            return None, None
+        return self.gemini.generate_image(prompt, reference_bytes=reference_bytes, reference_mime=reference_mime)
+
+    def get_dashboard_overview(self) -> dict[str, Any]:
+        """Return aggregate stats, key pool health, and user overview for the Web Admin Dashboard."""
+        stats = self.get_stats()
+        users = self.memory.list_users_overview(limit=30)
+        key_pool = self.gemini.key_pool_stats() if self.gemini else {"total": 0, "healthy": 0}
+        return {
+            "stats": stats,
+            "users": users,
+            "key_pool": key_pool,
+            "ai_model": self.gemini.model if self.gemini else "Lokal NLP",
+        }
+
+    def get_dashboard_user(self, user_id: int) -> dict[str, Any]:
+        """Return detailed user memory & history for the Web Admin Dashboard."""
+        return self.memory.get_user_detail(user_id)
 
     def reset(self, user_id: int) -> None:
         """Reset all stored memory and affinity for a user."""
