@@ -8,9 +8,9 @@ import tempfile
 import unittest
 
 from ai_engine import JishukaEngine
-from ai_engine.gemini_client import build_system_prompt, parse_mood_tag, strip_audio_tags
+from ai_engine.gemini_client import build_system_prompt, parse_dual_reply, parse_mood_tag, strip_audio_tags
 from ai_engine.nlp import extract_facts
-from ai_engine.tts import _pcm_to_ogg_opus, _prepare_uzbek_for_tts
+from ai_engine.tts import GeminiTTS, _pcm_to_ogg_opus, _prepare_uzbek_for_tts
 
 
 class JishukaEngineTests(unittest.TestCase):
@@ -242,34 +242,88 @@ class JishukaEngineTests(unittest.TestCase):
         self.assertIn("ғалати", cleaned.lower())
         self.assertIn("хўп...", cleaned.lower())
 
-    def test_strip_audio_tags_and_pop_tts_text(self) -> None:
+    def test_strip_audio_tags_and_dual_reply(self) -> None:
         self.assertEqual(strip_audio_tags("Voy jonim [giggles] nima gap?"), "Voy jonim nima gap?")
 
-        class TagStubGemini:
+        parsed = parse_dual_reply(
+            "[mood:flirty] [react:❤️] Voy jonim, qayerda yuribsan?\n"
+            "<voice>[sighs] Voooy jonim... [giggles] qatta yuribsan-ey?</voice>\n"
+            "<media_note>Kofe ichib o'tirgan rasm yubordi</media_note>"
+        )
+        self.assertEqual(parsed["mood"], "flirty")
+        self.assertEqual(parsed["reaction"], "❤️")
+        self.assertEqual(parsed["text"], "Voy jonim, qayerda yuribsan?")
+        self.assertIn("[sighs]", parsed["voice_script"])
+        self.assertIn("[giggles]", parsed["voice_script"])
+        self.assertEqual(parsed["media_note"], "Kofe ichib o'tirgan rasm yubordi")
+
+        class DualStubGemini:
             model = "gemini-3.5-flash-lite"
 
             def generate_reply(self, system_prompt: str, history: list[dict], user_text: str) -> str:
-                return "[mood:playful] Voy jonim, qattasan-ey? [giggles] Sog'inib ketdim!"
+                return (
+                    "[mood:playful] [react:🔥] Voy jonim, nima gap?\n"
+                    "<voice>Voy jonim... [giggles] nima gap-ey?</voice>"
+                )
+
+            def close(self) -> None:
+                pass
 
         eng = JishukaEngine(os.path.join(self.tmp_dir, "tts_tags.db"), owner_ids={8822727448})
         try:
-            eng.gemini = TagStubGemini()  # type: ignore[assignment]
-            visible = eng.reply(8822727448, "Diyorbek", "salom")
-            self.assertEqual(visible, "Voy jonim, qattasan-ey? Sog'inib ketdim!")
-            self.assertNotIn("[giggles]", visible)
-
-            tts_text = eng.pop_tts_text(8822727448, visible)
-            self.assertIn("[giggles]", tts_text)
-            # Subsequent pop falls back to visible
-            self.assertEqual(eng.pop_tts_text(8822727448, visible), visible)
+            eng.gemini = DualStubGemini()  # type: ignore[assignment]
+            res = eng.reply_rich(8822727448, "Diyorbek", "salom", chat_id=8822727448, voice_mode="on")
+            self.assertEqual(res.text, "Voy jonim, nima gap?")
+            self.assertNotIn("[giggles]", res.text)
+            self.assertIn("[giggles]", res.voice_script)
+            self.assertEqual(res.reaction, "🔥")
+            self.assertTrue(res.send_voice)
         finally:
             eng.close()
 
+    def test_should_send_voice(self) -> None:
+        self.assertFalse(self.engine.should_send_voice("Xo'p 😊", "playful", False, "auto"))
+        self.assertTrue(self.engine.should_send_voice("Xo'p", "playful", True, "auto"))
+        self.assertTrue(self.engine.should_send_voice("Seni juda sog'inib ketdim-ku jonim!", "flirty", False, "auto"))
+        self.assertFalse(self.engine.should_send_voice("Seni juda sog'inib ketdim-ku jonim!", "flirty", False, "off"))
+        self.assertTrue(self.engine.should_send_voice("Ha", "playful", False, "on"))
+
+    def test_episodic_memories_and_chat_separation(self) -> None:
+        self.engine.memory.add_message(50, "user", "Shaxsiy sirim", "gemini", chat_id=50)
+        self.engine.memory.add_message(50, "user", "Guruhdagi gap", "gemini", chat_id=-100999)
+
+        priv_msgs = self.engine.memory.get_recent_messages(50, limit=10, chat_id=50)
+        grp_msgs = self.engine.memory.get_recent_messages(50, limit=10, chat_id=-100999)
+        self.assertEqual(len(priv_msgs), 1)
+        self.assertEqual(priv_msgs[0]["text"], "Shaxsiy sirim")
+        self.assertEqual(len(grp_msgs), 1)
+        self.assertEqual(grp_msgs[0]["text"], "Guruhdagi gap")
+
+        self.engine.memory.add_episodic_memory(50, "Ertaga imtihon", follow_up_at="2020-01-01T00:00:00+00:00")
+        self.engine.memory.get_or_create_user(50, "Student")
+        due = self.engine.memory.get_due_followups("2026-12-09T12:00:00+00:00")
+        self.assertEqual(len(due), 1)
+        self.assertEqual(due[0]["event_text"], "Ertaga imtihon")
+        self.engine.memory.mark_episodic_done(due[0]["id"])
+        self.assertEqual(len(self.engine.memory.get_due_followups("2026-12-09T12:00:00+00:00")), 0)
+
+    def test_gemini_tts_preserves_inline_tags_in_directors_notes(self) -> None:
+        gtts = GeminiTTS("fake-key", "Leda")
+        try:
+            prompt = gtts._prepare_prompt("Voooy jonim... [giggles] sog'indim!", "flirty", is_owner=True, target_name="Diyorbek")
+            self.assertIn("# AUDIO PROFILE", prompt)
+            self.assertIn("#### TRANSCRIPT", prompt)
+            self.assertIn("[giggles]", prompt)
+            self.assertIn("Vooy jonim", prompt)
+        finally:
+            gtts.close()
+
     def test_pcm_to_ogg_opus(self) -> None:
-        # 0.25s of silence at 24kHz mono 16-bit PCM
         dummy_pcm = b"\x00\x00" * 6000
         encoded = _pcm_to_ogg_opus(dummy_pcm, sample_rate=24000)
-        self.assertTrue(encoded.startswith(b"OggS") or encoded.startswith(b"RIFF"))
+        self.assertIsNotNone(encoded)
+        assert encoded is not None
+        self.assertTrue(encoded.startswith(b"OggS"))
         self.assertGreater(len(encoded), 100)
 
 

@@ -1,0 +1,179 @@
+"""Proactive Initiative Engine: scheduled & /ping-triggered unprompted follow-ups in local timezone."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from aiogram import Bot
+from aiogram.types import BufferedInputFile
+
+from ai_engine.engine import JishukaEngine, ReplyResult
+from ai_engine.tts import ElevenLabsTTS, GeminiTTS
+from config import Config
+
+logger = logging.getLogger("jishuka-proactive")
+
+
+class ProactiveEngine:
+    """Checks for due episodic follow-ups and silent owner check-ins without spamming."""
+
+    def __init__(
+        self,
+        engine: JishukaEngine,
+        bot: Bot,
+        gemini_tts: GeminiTTS | None,
+        eleven_tts: ElevenLabsTTS | None,
+        cfg: Config,
+    ) -> None:
+        self.engine = engine
+        self.bot = bot
+        self.gemini_tts = gemini_tts
+        self.eleven_tts = eleven_tts
+        self.cfg = cfg
+        self._lock = asyncio.Lock()
+        try:
+            self._tz = ZoneInfo(cfg.timezone)
+        except Exception:
+            self._tz = timezone.utc
+
+    def _is_enabled(self) -> bool:
+        default_val = "on" if self.cfg.proactive_enabled else "off"
+        return self.engine.get_setting("proactive_enabled", default_val) == "on"
+
+    def _is_quiet_hours(self, local_dt: datetime) -> bool:
+        # Quiet hours: 00:30 to 08:00 local time
+        minutes = local_dt.hour * 60 + local_dt.minute
+        return 30 <= minutes < 8 * 60
+
+    async def _deliver(self, user_id: int, result: ReplyResult) -> None:
+        voice_enabled = self.engine.get_setting("voice_enabled", "on") == "on"
+        has_tts = (self.gemini_tts is not None) or (self.eleven_tts is not None)
+        if voice_enabled and has_tts and result.send_voice:
+            provider = self.engine.get_setting("tts_provider", self.cfg.tts_provider)
+            g_voice = self.engine.get_setting("gemini_voice", "") or self.cfg.gemini_tts_voice
+            e_voice = self.engine.get_setting("voice_id", "") or self.cfg.elevenlabs_voice_id
+
+            audio_bytes: bytes | None = None
+            if provider == "elevenlabs":
+                if self.eleven_tts is not None:
+                    audio_bytes = await asyncio.to_thread(
+                        self.eleven_tts.synthesize, result.voice_script, e_voice, result.mood
+                    )
+                if audio_bytes is None and self.gemini_tts is not None:
+                    audio_bytes = await asyncio.to_thread(
+                        self.gemini_tts.synthesize,
+                        result.voice_script,
+                        g_voice,
+                        result.mood,
+                        result.is_owner,
+                        result.user_name,
+                    )
+            else:
+                if self.gemini_tts is not None:
+                    audio_bytes = await asyncio.to_thread(
+                        self.gemini_tts.synthesize,
+                        result.voice_script,
+                        g_voice,
+                        result.mood,
+                        result.is_owner,
+                        result.user_name,
+                    )
+                if audio_bytes is None and self.eleven_tts is not None:
+                    audio_bytes = await asyncio.to_thread(
+                        self.eleven_tts.synthesize, result.voice_script, e_voice, result.mood
+                    )
+
+            if audio_bytes:
+                await self.bot.send_voice(
+                    chat_id=user_id,
+                    voice=BufferedInputFile(audio_bytes, filename="jishuka.ogg"),
+                )
+                return
+
+        await self.bot.send_message(chat_id=user_id, text=result.text)
+
+    async def check_and_send_once(self) -> int:
+        """Run one proactive check cycle (returns number of messages sent)."""
+        if not self._is_enabled():
+            return 0
+        if self._lock.locked():
+            return 0
+
+        async with self._lock:
+            now_utc = datetime.now(timezone.utc)
+            local_dt = now_utc.astimezone(self._tz)
+            if self._is_quiet_hours(local_dt):
+                return 0
+
+            now_iso = now_utc.isoformat(timespec="seconds")
+            voice_mode = self.engine.get_setting("voice_mode", self.cfg.voice_mode)
+            sent_count = 0
+
+            # 1. Due episodic follow-ups
+            due_items = await asyncio.to_thread(self.engine.memory.get_due_followups, now_iso, 3)
+            for item in due_items:
+                uid = int(item["user_id"])
+                if not self.engine.is_admin(uid):
+                    continue
+                res = await asyncio.to_thread(
+                    self.engine.generate_proactive_message,
+                    uid,
+                    "follow_up",
+                    str(item["event_text"]),
+                    voice_mode,
+                )
+                if res:
+                    try:
+                        await self._deliver(uid, res)
+                        await asyncio.to_thread(self.engine.memory.mark_episodic_done, int(item["id"]))
+                        sent_count += 1
+                    except Exception as err:
+                        logger.warning("Proactive follow-up send failed for %s: %s", uid, err)
+
+            # 2. Owner check-in after >= 6 hours of silence (only during 08:30-23:30)
+            local_minutes = local_dt.hour * 60 + local_dt.minute
+            if 8 * 60 + 30 <= local_minutes <= 23 * 60 + 30 and sent_count == 0:
+                candidates: list[dict[str, Any]] = await asyncio.to_thread(
+                    self.engine.memory.get_proactive_candidates
+                )
+                for row in candidates:
+                    uid = int(row["user_id"])
+                    if not self.engine.is_root_owner(uid):
+                        continue
+                    last_user_raw = row.get("last_user_msg_at")
+                    if not last_user_raw:
+                        continue
+                    try:
+                        last_user_dt = datetime.fromisoformat(str(last_user_raw))
+                    except ValueError:
+                        continue
+                    if (now_utc - last_user_dt).total_seconds() < 6 * 3600:
+                        continue
+
+                    res = await asyncio.to_thread(
+                        self.engine.generate_proactive_message,
+                        uid,
+                        "miss_you",
+                        "",
+                        voice_mode,
+                    )
+                    if res:
+                        try:
+                            await self._deliver(uid, res)
+                            sent_count += 1
+                        except Exception as err:
+                            logger.warning("Proactive check-in send failed for %s: %s", uid, err)
+            return sent_count
+
+    async def run_loop(self, interval_seconds: int = 300) -> None:
+        """Background 5-minute periodic proactive check loop."""
+        while True:
+            await asyncio.sleep(interval_seconds)
+            try:
+                await self.check_and_send_once()
+            except Exception as err:
+                logger.warning("Proactive loop error: %s", err)

@@ -1,4 +1,4 @@
-"""Telegram bot entrypoint for Jishuka AI Bot (Admin-Only, ElevenLabs TTS, Vision/Voice, Group Mode, Neon DB)."""
+"""Telegram bot entrypoint: Webhook/Polling, Debounce, Continuous ChatAction, 3-Layer Memory, Proactive AI."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import asyncio
 import io
 import logging
 import sys
+from contextlib import suppress
+from typing import Any
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatAction, ChatType
@@ -16,11 +18,15 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    ReactionTypeEmoji,
 )
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 
 from ai_engine import JishukaEngine
+from ai_engine.engine import ReplyResult
 from ai_engine.knowledge import MOODS
+from ai_engine.proactive import ProactiveEngine
 from ai_engine.tts import GEMINI_VOICES, ElevenLabsTTS, GeminiTTS
 from config import load_config
 
@@ -81,7 +87,8 @@ async def _check_access(message: Message, engine: JishukaEngine) -> bool:
     """Enforce admin-only access; notify politely in private chats, stay silent in groups."""
     if not message.from_user:
         return False
-    if engine.is_admin(message.from_user.id):
+    is_adm = await asyncio.to_thread(engine.is_admin, message.from_user.id)
+    if is_adm:
         return True
     if not _is_group_chat(message):
         await message.answer("🔒 Kechirasiz, bu bot faqat adminlar uchun ishlaydi.")
@@ -94,12 +101,13 @@ def _is_voice_enabled(engine: JishukaEngine, has_tts: bool) -> bool:
     return engine.get_setting("voice_enabled", "on") == "on"
 
 
-def _format_stats_text(engine: JishukaEngine, has_tts: bool, default_provider: str) -> str:
+def _format_stats_text(engine: JishukaEngine, has_tts: bool, default_provider: str, default_voice_mode: str) -> str:
     stats = engine.get_stats()
     ai_mode = f"Gemini ({engine.gemini.model})" if engine.gemini else "Lokal NLP"
     provider = engine.get_setting("tts_provider", default_provider)
     provider_label = "Gemini TTS" if provider == "gemini" else "ElevenLabs v4"
-    voice_state = f"Yoqilgan ({provider_label})" if _is_voice_enabled(engine, has_tts) else "O'chirilgan"
+    voice_mode = engine.get_setting("voice_mode", default_voice_mode)
+    voice_state = f"Yoqilgan ({provider_label}, rejim: {voice_mode})" if _is_voice_enabled(engine, has_tts) else "O'chirilgan"
     return (
         "📊 **Jishuka Bot Statistikasi:**\n\n"
         f"• Jami foydalanuvchilar: **{stats['total_users']}**\n"
@@ -124,24 +132,15 @@ def _format_admins_text(engine: JishukaEngine) -> str:
     )
 
 
-async def _start_health_server(port: int) -> web.AppRunner:
-    """Start HTTP healthcheck + keep-alive /ping endpoints for Render Web Services."""
-    app = web.Application()
-
-    async def handle_root(_request: web.Request) -> web.Response:
-        return web.Response(text="Jishuka Bot is running!")
-
-    async def handle_ping(_request: web.Request) -> web.Response:
-        return web.Response(text="ok")
-
-    app.router.add_get("/", handle_root)
-    app.router.add_get("/ping", handle_ping)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
-    logger.info("Healthcheck HTTP server running on 0.0.0.0:%s", port)
-    return runner
+async def _keep_chat_action(bot: Bot, chat_id: int, action: ChatAction, stop_event: asyncio.Event) -> None:
+    """Continuously refresh Telegram chat action every 4s until stop_event is set."""
+    while not stop_event.is_set():
+        with suppress(Exception):
+            await bot.send_chat_action(chat_id=chat_id, action=action)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=4.0)
+        except asyncio.TimeoutError:
+            continue
 
 
 async def main() -> None:
@@ -172,61 +171,139 @@ async def main() -> None:
 
     bot = Bot(token=cfg.bot_token)
     dp = Dispatcher()
+    proactive = ProactiveEngine(engine, bot, gemini_tts, eleven_tts, cfg)
 
     bot_me = await bot.get_me()
     bot_id = bot_me.id
     bot_username = (bot_me.username or "").lower()
     logger.info("Bot authenticated as @%s (id=%s)", bot_username, bot_id)
 
-    async def _send_jishuka_reply(message: Message, reply_text: str, is_group: bool) -> None:
-        tts_text = engine.pop_tts_text(message.from_user.id, reply_text) if message.from_user else reply_text
-        if _is_voice_enabled(engine, has_tts):
-            await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.RECORD_VOICE)
-            current_mood = "playful"
-            is_owner = False
-            if message.from_user:
-                tg_name = message.from_user.first_name or "Do'stim"
-                prof = await asyncio.to_thread(engine.get_profile, message.from_user.id, tg_name)
-                current_mood = str(prof.get("mood", "playful"))
-                is_owner = bool(prof.get("is_owner", False))
+    # Per-(chat_id, user_id) 2.0s debounce state for rapid multi-line text messages
+    debounce_buffers: dict[tuple[int, int], list[Message]] = {}
+    debounce_tasks: dict[tuple[int, int], asyncio.Task[Any]] = {}
 
-            provider = engine.get_setting("tts_provider", cfg.tts_provider)
-            g_voice = engine.get_setting("gemini_voice", "") or cfg.gemini_tts_voice
-            e_voice = engine.get_setting("voice_id", "") or cfg.elevenlabs_voice_id
+    async def _send_jishuka_reply(message: Message, result: ReplyResult, is_group: bool) -> None:
+        if result.reaction:
+            with suppress(Exception):
+                await bot.set_message_reaction(
+                    chat_id=message.chat.id,
+                    message_id=message.message_id,
+                    reaction=[ReactionTypeEmoji(emoji=result.reaction)],
+                )
 
+        if result.message_count > 0 and result.message_count % 6 == 0:
+            asyncio.create_task(
+                asyncio.to_thread(engine.refresh_memory_background, message.from_user.id if message.from_user else 0, message.chat.id)
+            )
+
+        voice_on = _is_voice_enabled(engine, has_tts)
+        if voice_on and result.send_voice:
+            stop_action = asyncio.Event()
+            action_task = asyncio.create_task(
+                _keep_chat_action(bot, message.chat.id, ChatAction.RECORD_VOICE, stop_action)
+            )
             audio_bytes: bytes | None = None
-            if provider == "elevenlabs":
-                if eleven_tts is not None:
-                    audio_bytes = await asyncio.to_thread(eleven_tts.synthesize, tts_text, e_voice, current_mood)
-                if audio_bytes is None and gemini_tts is not None:
-                    audio_bytes = await asyncio.to_thread(gemini_tts.synthesize, tts_text, g_voice, current_mood, is_owner)
-            else:
-                if gemini_tts is not None:
-                    audio_bytes = await asyncio.to_thread(gemini_tts.synthesize, tts_text, g_voice, current_mood, is_owner)
-                if audio_bytes is None and eleven_tts is not None:
-                    audio_bytes = await asyncio.to_thread(eleven_tts.synthesize, tts_text, e_voice, current_mood)
+            try:
+                provider = engine.get_setting("tts_provider", cfg.tts_provider)
+                g_voice = engine.get_setting("gemini_voice", "") or cfg.gemini_tts_voice
+                e_voice = engine.get_setting("voice_id", "") or cfg.elevenlabs_voice_id
+
+                if provider == "elevenlabs":
+                    if eleven_tts is not None:
+                        audio_bytes = await asyncio.to_thread(
+                            eleven_tts.synthesize, result.voice_script, e_voice, result.mood
+                        )
+                    if audio_bytes is None and gemini_tts is not None:
+                        audio_bytes = await asyncio.to_thread(
+                            gemini_tts.synthesize,
+                            result.voice_script,
+                            g_voice,
+                            result.mood,
+                            result.is_owner,
+                            result.user_name,
+                        )
+                else:
+                    if gemini_tts is not None:
+                        audio_bytes = await asyncio.to_thread(
+                            gemini_tts.synthesize,
+                            result.voice_script,
+                            g_voice,
+                            result.mood,
+                            result.is_owner,
+                            result.user_name,
+                        )
+                    if audio_bytes is None and eleven_tts is not None:
+                        audio_bytes = await asyncio.to_thread(
+                            eleven_tts.synthesize, result.voice_script, e_voice, result.mood
+                        )
+            finally:
+                stop_action.set()
+                with suppress(Exception):
+                    await action_task
 
             if audio_bytes:
+                # Caption-free voice note for natural human Telegram feel
                 voice_file = BufferedInputFile(audio_bytes, filename="jishuka.ogg")
-                caption = reply_text[:1024]
                 if is_group:
-                    await message.reply_voice(voice_file, caption=caption)
+                    await message.reply_voice(voice_file)
                 else:
-                    await message.answer_voice(voice_file, caption=caption)
+                    await message.answer_voice(voice_file)
                 return
 
-        await message.reply(reply_text) if is_group else await message.answer(reply_text)
+        await message.reply(result.text) if is_group else await message.answer(result.text)
+
+    async def _flush_debounced_text(key: tuple[int, int]) -> None:
+        try:
+            await asyncio.sleep(2.0)
+        except asyncio.CancelledError:
+            return
+        messages = debounce_buffers.pop(key, [])
+        debounce_tasks.pop(key, None)
+        if not messages:
+            return
+        last_msg = messages[-1]
+        if not last_msg.from_user:
+            return
+
+        combined_text = "\n".join(m.text.strip() for m in messages if m.text).strip()
+        if not combined_text:
+            return
+
+        tg_name = last_msg.from_user.first_name or "Do'stim"
+        is_group = _is_group_chat(last_msg)
+        voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
+
+        stop_typing = asyncio.Event()
+        typing_task = asyncio.create_task(
+            _keep_chat_action(bot, last_msg.chat.id, ChatAction.TYPING, stop_typing)
+        )
+        try:
+            result = await asyncio.to_thread(
+                engine.reply_rich,
+                last_msg.from_user.id,
+                tg_name,
+                combined_text,
+                last_msg.chat.id,
+                is_group,
+                voice_mode,
+            )
+        finally:
+            stop_typing.set()
+            with suppress(Exception):
+                await typing_task
+
+        await _send_jishuka_reply(last_msg, result, is_group)
 
     @dp.message(Command("start"))
     async def cmd_start(message: Message) -> None:
         if not await _check_access(message, engine) or not message.from_user:
             return
         tg_name = message.from_user.first_name or "Azizim"
-        profile = engine.get_profile(message.from_user.id, tg_name)
+        profile = await asyncio.to_thread(engine.get_profile, message.from_user.id, tg_name)
         if profile["is_owner"]:
             await message.answer(
                 f"Voy, keldingmi, {profile['name']}? ❤️ Men seni kutib o'tirgandim-ku!\n"
-                "Matn, rasm yoki ovozli xabar yuborsang hammasini tushunaman. Ovozli javobni boshqarish uchun /voice yoz.",
+                "Matn, rasm yoki ovoz yuborsang hammasini tushunaman. Buyruqlar: /help",
             )
             return
         await message.answer(
@@ -239,17 +316,18 @@ async def main() -> None:
         if not await _check_access(message, engine):
             return
         await message.answer(
-            "🏹 **Jishuka Bot buyruqlari (Admin-Only):**\n\n"
+            "🏹 **Jishuka Bot buyruqlari:**\n\n"
             "• `/start` — Suhbatni boshlash\n"
             "• `/profile` — Profiling, baza va ovoz holati\n"
+            "• `/memories` — 3 qatlamli xotira (faktlar, xulosa, voqealar)\n"
             "• `/mood` — Jishuka kayfiyatini o'zgartirish\n"
-            "• `/voice` — ElevenLabs ovozli javobni yoqish/o'chirish\n"
-            "• `/voices` — ElevenLabs'dagi ovozlar ro'yxati\n"
-            "• `/setvoice ID` — Boshqa ovozni (Voice ID) tanlash\n"
+            "• `/voice` — Ovozli javoblarni yoqish/o'chirish\n"
+            "• `/voicemode auto|on|off` — Aqlli ovoz rejimi\n"
+            "• `/voices` — Mavjud ovozlar ro'yxati\n"
+            "• `/setvoice NOM_YOKI_ID` — Ovozni almashtirish\n"
+            "• `/proactive` — O'zi birinchi yozishini yoqish/o'chirish\n"
             "• `/admin` — Admin boshqaruv paneli\n"
-            "• `/addadmin ID` — Yangi admin qo'shish\n"
-            "• `/deladmin ID` — Adminni o'chirish\n"
-            "• `/admins` — Adminlar ro'yxati\n"
+            "• `/addadmin ID` / `/deladmin ID` / `/admins` — Adminlar\n"
             "• `/stats` — Statistika\n"
             "• `/teach savol | javob` — Yangi javob o'rgatish\n"
             "• `/unknowns` — Tushunilmagan xabarlar\n"
@@ -263,11 +341,12 @@ async def main() -> None:
         if not await _check_access(message, engine) or not message.from_user:
             return
         tg_name = message.from_user.first_name or "Do'stim"
-        prof = engine.get_profile(message.from_user.id, tg_name)
+        prof = await asyncio.to_thread(engine.get_profile, message.from_user.id, tg_name)
         facts: dict[str, str] = prof["facts"]
         facts_lines = "\n".join(f"  - {k}: {v}" for k, v in facts.items()) if facts else "  (hali saqlangan fakt yo'q)"
         rank_display = "Sevgilisi & Asosiy Admin ❤️" if prof["is_owner"] else "Admin 🛡"
-        voice_status = "Yoqilgan 🎙️" if _is_voice_enabled(engine, has_tts) else "O'chirilgan 🔇"
+        v_mode = engine.get_setting("voice_mode", cfg.voice_mode)
+        voice_status = f"Yoqilgan ({v_mode}) 🎙️" if _is_voice_enabled(engine, has_tts) else "O'chirilgan 🔇"
         await message.answer(
             f"🏹 **Profiling:**\n"
             f"• Ism: {prof['name']}\n"
@@ -281,6 +360,59 @@ async def main() -> None:
             parse_mode="Markdown",
         )
 
+    @dp.message(Command("memories"))
+    async def cmd_memories(message: Message) -> None:
+        if not await _check_access(message, engine) or not message.from_user:
+            return
+        tg_name = message.from_user.first_name or "Do'stim"
+        mem = await asyncio.to_thread(engine.get_memories_overview, message.from_user.id, tg_name)
+        facts_str = "\n".join(f"  • {k}: {v}" for k, v in mem["facts"].items()) or "  (yo'q)"
+        summary_str = mem["summary"] or "(hali yig'ilmagan — har 6 xabarda yangilanadi)"
+        episodic_str = (
+            "\n".join(f"  • {e['event_text']}" for e in mem["episodic"])
+            if mem["episodic"]
+            else "  (faol reja/voqea yo'q)"
+        )
+        await message.answer(
+            "🧠 **3-Qatlamli Xotira:**\n\n"
+            f"1️⃣ **Faktlar:**\n{facts_str}\n\n"
+            f"2️⃣ **Suhbat xulosasi:**\n  {summary_str}\n\n"
+            f"3️⃣ **Faol voqealar / rejalar:**\n{episodic_str}",
+            parse_mode="Markdown",
+        )
+
+    @dp.message(Command("voicemode"))
+    async def cmd_voicemode(message: Message) -> None:
+        if not await _check_access(message, engine) or not message.text:
+            return
+        arg = message.text.partition(" ")[2].strip().lower()
+        if arg not in {"auto", "on", "off"}:
+            curr = engine.get_setting("voice_mode", cfg.voice_mode)
+            await message.answer(
+                f"Hozirgi ovoz rejimi: **{curr}**\n"
+                "O'zgartirish: `/voicemode auto`, `/voicemode on`, yoki `/voicemode off`\n"
+                "• `auto` — qisqa gapda tez matn, hissiyotli/uzun/ovozli paytda voice\n"
+                "• `on` — doim voice\n"
+                "• `off` — faqat matn",
+                parse_mode="Markdown",
+            )
+            return
+        engine.set_setting("voice_mode", arg)
+        await message.answer(f"✅ Ovoz rejimi o'zgartirildi: **{arg}**", parse_mode="Markdown")
+
+    @dp.message(Command("proactive"))
+    async def cmd_proactive(message: Message) -> None:
+        if not await _check_access(message, engine):
+            return
+        default_val = "on" if cfg.proactive_enabled else "off"
+        currently_on = engine.get_setting("proactive_enabled", default_val) == "on"
+        new_val = "off" if currently_on else "on"
+        engine.set_setting("proactive_enabled", new_val)
+        if new_val == "on":
+            await message.answer("💌 O'zi birinchi bo'lib yozish (Proactive AI) **yoqildi**!", parse_mode="Markdown")
+        else:
+            await message.answer("🔕 O'zi birinchi bo'lib yozish **o'chirildi**.", parse_mode="Markdown")
+
     @dp.message(Command("mood"))
     async def cmd_mood(message: Message) -> None:
         if not await _check_access(message, engine):
@@ -291,12 +423,12 @@ async def main() -> None:
     async def cb_mood(callback: CallbackQuery) -> None:
         if not callback.from_user or not callback.data:
             return
-        if not engine.is_admin(callback.from_user.id):
+        if not await asyncio.to_thread(engine.is_admin, callback.from_user.id):
             await callback.answer("Ruxsat yo'q!", show_alert=True)
             return
         mood_key = callback.data.split(":", 1)[1]
         tg_name = callback.from_user.first_name or "Do'stim"
-        if engine.set_mood(callback.from_user.id, mood_key, tg_name):
+        if await asyncio.to_thread(engine.set_mood, callback.from_user.id, mood_key, tg_name):
             label = MOODS[mood_key]["label"]
             await callback.answer("Kayfiyat yangilandi!")
             if callback.message:
@@ -380,7 +512,7 @@ async def main() -> None:
             await message.answer("Format: `/addadmin TELEGRAM_ID`\nMasalan: `/addadmin 123456789`", parse_mode="Markdown")
             return
         target_id = int(raw_id)
-        engine.add_admin(target_id, message.from_user.id)
+        await asyncio.to_thread(engine.add_admin, target_id, message.from_user.id)
         await message.answer(f"✅ Yangi admin qo'shildi: `{target_id}`", parse_mode="Markdown")
 
     @dp.message(Command("deladmin"))
@@ -395,7 +527,7 @@ async def main() -> None:
         if engine.is_root_owner(target_id):
             await message.answer("👑 Asosiy adminni o'chirib bo'lmaydi!")
             return
-        if engine.remove_admin(target_id):
+        if await asyncio.to_thread(engine.remove_admin, target_id):
             await message.answer(f"🗑 Admin o'chirildi: `{target_id}`", parse_mode="Markdown")
         else:
             await message.answer(f"Bunday qo'shilgan admin topilmadi: `{target_id}`", parse_mode="Markdown")
@@ -411,7 +543,7 @@ async def main() -> None:
         if not await _check_access(message, engine):
             return
         await message.answer(
-            _format_stats_text(engine, has_tts, cfg.tts_provider) + "\n\nKerakli bo'limni tanlang:",
+            _format_stats_text(engine, has_tts, cfg.tts_provider, cfg.voice_mode) + "\n\nKerakli bo'limni tanlang:",
             reply_markup=_build_admin_keyboard(_is_voice_enabled(engine, has_tts)),
             parse_mode="Markdown",
         )
@@ -420,7 +552,7 @@ async def main() -> None:
     async def cb_admin(callback: CallbackQuery) -> None:
         if not callback.from_user or not callback.data:
             return
-        if not engine.is_admin(callback.from_user.id):
+        if not await asyncio.to_thread(engine.is_admin, callback.from_user.id):
             await callback.answer("Ruxsat yo'q!", show_alert=True)
             return
         action = callback.data.split(":", 1)[1]
@@ -431,7 +563,7 @@ async def main() -> None:
         if action in {"stats", "refresh"}:
             await callback.answer("Yangilandi!" if action == "refresh" else None)
             await callback.message.edit_text(
-                _format_stats_text(engine, has_tts, cfg.tts_provider) + "\n\nKerakli bo'limni tanlang:",
+                _format_stats_text(engine, has_tts, cfg.tts_provider, cfg.voice_mode) + "\n\nKerakli bo'limni tanlang:",
                 reply_markup=_build_admin_keyboard(_is_voice_enabled(engine, has_tts)),
                 parse_mode="Markdown",
             )
@@ -451,13 +583,13 @@ async def main() -> None:
             engine.set_setting("voice_enabled", new_state)
             await callback.answer("Ovoz yoqildi!" if new_state == "on" else "Ovoz o'chirildi!")
             await callback.message.edit_text(
-                _format_stats_text(engine, has_tts, cfg.tts_provider) + "\n\nKerakli bo'limni tanlang:",
+                _format_stats_text(engine, has_tts, cfg.tts_provider, cfg.voice_mode) + "\n\nKerakli bo'limni tanlang:",
                 reply_markup=_build_admin_keyboard(_is_voice_enabled(engine, has_tts)),
                 parse_mode="Markdown",
             )
         elif action == "unknowns":
             await callback.answer()
-            rows = engine.get_recent_unknowns(limit=10)
+            rows = await asyncio.to_thread(engine.get_recent_unknowns, 10)
             if not rows:
                 txt = "🎯 Hozircha tushunilmagan xabarlar yo'q!"
             else:
@@ -484,7 +616,10 @@ async def main() -> None:
     async def cmd_stats(message: Message) -> None:
         if not await _check_access(message, engine):
             return
-        await message.answer(_format_stats_text(engine, has_tts, cfg.tts_provider), parse_mode="Markdown")
+        await message.answer(
+            _format_stats_text(engine, has_tts, cfg.tts_provider, cfg.voice_mode),
+            parse_mode="Markdown",
+        )
 
     @dp.message(Command("broadcast"))
     async def cmd_broadcast(message: Message) -> None:
@@ -495,7 +630,7 @@ async def main() -> None:
             await message.answer("Format: `/broadcast Yuboriladigan matn`", parse_mode="Markdown")
             return
 
-        user_ids = engine.get_all_user_ids()
+        user_ids = await asyncio.to_thread(engine.get_all_user_ids)
         sent = 0
         failed = 0
         status_msg = await message.answer(f"📢 {len(user_ids)} ta foydalanuvchiga yuborilmoqda...")
@@ -526,7 +661,7 @@ async def main() -> None:
             await message.answer("Savol ham, javob ham bo'sh bo'lmasligi kerak.")
             return
 
-        engine.teach(pattern, response, message.from_user.id)
+        await asyncio.to_thread(engine.teach, pattern, response, message.from_user.id)
         await message.answer(
             f"Ajoyib! Yangi bilim xotiramga yozildi ✨\n• Savol: _{pattern}_\n• Javob: {response}",
             parse_mode="Markdown",
@@ -536,7 +671,7 @@ async def main() -> None:
     async def cmd_unknowns(message: Message) -> None:
         if not await _check_access(message, engine):
             return
-        rows = engine.get_recent_unknowns(limit=10)
+        rows = await asyncio.to_thread(engine.get_recent_unknowns, 10)
         if not rows:
             await message.answer("Hozircha tushunilmagan xabarlar yo'q! 🎯")
             return
@@ -547,12 +682,12 @@ async def main() -> None:
     async def cmd_reset(message: Message) -> None:
         if not await _check_access(message, engine) or not message.from_user:
             return
-        engine.reset(message.from_user.id)
+        await asyncio.to_thread(engine.reset, message.from_user.id)
         await message.answer("Xotiram tozalandi! Qani, boshidan tanishamiz — salom! 🏹")
 
     @dp.message(F.new_chat_members)
     async def handle_new_members(message: Message) -> None:
-        if not message.from_user or not engine.is_admin(message.from_user.id):
+        if not message.from_user or not await asyncio.to_thread(engine.is_admin, message.from_user.id):
             return
         if not message.new_chat_members:
             return
@@ -570,22 +705,33 @@ async def main() -> None:
             return
         if not _should_reply_in_group(message, bot_id, bot_username):
             return
-        await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
-        buf = io.BytesIO()
-        await bot.download(message.photo[-1], destination=buf)
-        tg_name = message.from_user.first_name or "Do'stim"
-        caption = message.caption or ""
-        is_group = _is_group_chat(message)
-        reply_text = await asyncio.to_thread(
-            engine.reply_media,
-            message.from_user.id,
-            tg_name,
-            buf.getvalue(),
-            "image/jpeg",
-            caption,
-            is_group,
+        stop_typing = asyncio.Event()
+        typing_task = asyncio.create_task(
+            _keep_chat_action(bot, message.chat.id, ChatAction.TYPING, stop_typing)
         )
-        await _send_jishuka_reply(message, reply_text, is_group)
+        try:
+            buf = io.BytesIO()
+            await bot.download(message.photo[-1], destination=buf)
+            tg_name = message.from_user.first_name or "Do'stim"
+            caption = message.caption or ""
+            is_group = _is_group_chat(message)
+            voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
+            result = await asyncio.to_thread(
+                engine.reply_media_rich,
+                message.from_user.id,
+                tg_name,
+                buf.getvalue(),
+                "image/jpeg",
+                caption,
+                message.chat.id,
+                is_group,
+                voice_mode,
+            )
+        finally:
+            stop_typing.set()
+            with suppress(Exception):
+                await typing_task
+        await _send_jishuka_reply(message, result, is_group)
 
     @dp.message(F.voice)
     async def handle_voice(message: Message) -> None:
@@ -593,21 +739,32 @@ async def main() -> None:
             return
         if not _should_reply_in_group(message, bot_id, bot_username):
             return
-        await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
-        buf = io.BytesIO()
-        await bot.download(message.voice, destination=buf)
-        tg_name = message.from_user.first_name or "Do'stim"
-        is_group = _is_group_chat(message)
-        reply_text = await asyncio.to_thread(
-            engine.reply_media,
-            message.from_user.id,
-            tg_name,
-            buf.getvalue(),
-            "audio/ogg",
-            "",
-            is_group,
+        stop_typing = asyncio.Event()
+        typing_task = asyncio.create_task(
+            _keep_chat_action(bot, message.chat.id, ChatAction.TYPING, stop_typing)
         )
-        await _send_jishuka_reply(message, reply_text, is_group)
+        try:
+            buf = io.BytesIO()
+            await bot.download(message.voice, destination=buf)
+            tg_name = message.from_user.first_name or "Do'stim"
+            is_group = _is_group_chat(message)
+            voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
+            result = await asyncio.to_thread(
+                engine.reply_media_rich,
+                message.from_user.id,
+                tg_name,
+                buf.getvalue(),
+                "audio/ogg",
+                "",
+                message.chat.id,
+                is_group,
+                voice_mode,
+            )
+        finally:
+            stop_typing.set()
+            with suppress(Exception):
+                await typing_task
+        await _send_jishuka_reply(message, result, is_group)
 
     @dp.message(F.text)
     async def handle_text(message: Message) -> None:
@@ -615,28 +772,80 @@ async def main() -> None:
             return
         if not _should_reply_in_group(message, bot_id, bot_username):
             return
-        await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
-        tg_name = message.from_user.first_name or "Do'stim"
-        is_group = _is_group_chat(message)
-        reply_text = await asyncio.to_thread(
-            engine.reply,
-            message.from_user.id,
-            tg_name,
-            message.text,
-            is_group,
-        )
-        await _send_jishuka_reply(message, reply_text, is_group)
 
+        key = (message.chat.id, message.from_user.id)
+        debounce_buffers.setdefault(key, []).append(message)
+        prev_task = debounce_tasks.get(key)
+        if prev_task is not None and not prev_task.done():
+            prev_task.cancel()
+        debounce_tasks[key] = asyncio.create_task(_flush_debounced_text(key))
+
+    # Build aiohttp app for /, /ping (+ lazy proactive check), and optional /webhook
+    app = web.Application()
+
+    async def handle_root(_request: web.Request) -> web.Response:
+        return web.Response(text="Jishuka Bot is running!")
+
+    async def handle_ping(_request: web.Request) -> web.Response:
+        asyncio.create_task(proactive.check_and_send_once())
+        return web.Response(text="ok")
+
+    app.router.add_get("/", handle_root)
+    app.router.add_get("/ping", handle_ping)
+
+    proactive_task = asyncio.create_task(proactive.run_loop(300))
     runner: web.AppRunner | None = None
-    if cfg.port is not None:
-        runner = await _start_health_server(cfg.port)
 
-    logger.info("Jishuka AI bot ishga tushmoqda...")
     try:
-        await dp.start_polling(bot)
+        if cfg.webhook_url:
+            if cfg.port is None:
+                logger.warning("WEBHOOK_URL set without PORT; defaulting HTTP server port to 10000")
+            listen_port = cfg.port or 10000
+            webhook_handler = SimpleRequestHandler(
+                dispatcher=dp,
+                bot=bot,
+                secret_token=cfg.webhook_secret or None,
+            )
+            webhook_handler.register(app, path="/webhook")
+            setup_application(app, dp, bot=bot)
+
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "0.0.0.0", listen_port)
+            await site.start()
+
+            full_webhook = f"{cfg.webhook_url}/webhook"
+            await bot.set_webhook(
+                url=full_webhook,
+                secret_token=cfg.webhook_secret or None,
+                drop_pending_updates=False,
+            )
+            logger.info("Jishuka Webhook mode active at %s (port %s)", full_webhook, listen_port)
+            await asyncio.Event().wait()
+        else:
+            if cfg.port is not None:
+                runner = web.AppRunner(app)
+                await runner.setup()
+                site = web.TCPSite(runner, "0.0.0.0", cfg.port)
+                await site.start()
+                logger.info("Healthcheck HTTP server running on 0.0.0.0:%s", cfg.port)
+
+            with suppress(Exception):
+                await bot.delete_webhook(drop_pending_updates=False)
+            logger.info("Jishuka AI bot ishga tushmoqda (Polling mode)...")
+            await dp.start_polling(bot)
     finally:
+        proactive_task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await proactive_task
+        for t in list(debounce_tasks.values()):
+            t.cancel()
         if runner is not None:
             await runner.cleanup()
+        if gemini_tts is not None:
+            gemini_tts.close()
+        if eleven_tts is not None:
+            eleven_tts.close()
         engine.close()
         await bot.session.close()
 

@@ -1,11 +1,14 @@
-"""Core Jishuka AI conversation engine combining NLU, mood/affinity state, and SQLite memory."""
+"""Core Jishuka AI conversation engine with 3-layer memory, Dual-Script replies, and proactive check-ins."""
 
 from __future__ import annotations
 
+import logging
 import random
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
-from ai_engine.gemini_client import GeminiClient, build_system_prompt, parse_mood_tag, strip_audio_tags
+from ai_engine.gemini_client import GeminiClient, build_system_prompt, parse_dual_reply
 from ai_engine.knowledge import (
     CONTEXT_HANDLERS,
     FALLBACK_RESPONSES,
@@ -16,12 +19,32 @@ from ai_engine.knowledge import (
 from ai_engine.memory import MemoryStore
 from ai_engine.nlp import TfidfIndex, analyze_sentiment, extract_facts, normalize_text
 
+logger = logging.getLogger("jishuka-engine")
+
 LEARNED_THRESHOLD = 0.42
 INTENT_THRESHOLD = 0.28
 
 
+@dataclass
+class ReplyResult:
+    """Thread-safe structured output of a single conversation turn."""
+
+    text: str
+    voice_script: str
+    mood: str
+    send_voice: bool
+    reaction: str | None = None
+    is_owner: bool = False
+    user_name: str = "Do'stim"
+    message_count: int = 0
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
 class JishukaEngine:
-    """Self-contained Uzbek roleplay AI engine for Jishuka (Overgeared)."""
+    """Hybrid Uzbek roleplay AI engine for Jishuka with persistent 3-layer memory."""
 
     def __init__(
         self,
@@ -34,7 +57,6 @@ class JishukaEngine:
         self.memory = MemoryStore(db_path, database_url=database_url)
         self.index = TfidfIndex()
         self._learned_map: dict[str, str] = {}
-        self._last_tts_text: dict[int, str] = {}
         self.owner_ids: set[int] = set(owner_ids) if owner_ids else set()
         self.gemini: GeminiClient | None = (
             GeminiClient(gemini_api_key, gemini_model) if gemini_api_key.strip() else None
@@ -42,12 +64,10 @@ class JishukaEngine:
         self.rebuild_index()
 
     def close(self) -> None:
-        """Close underlying storage connection."""
+        """Close storage and HTTP connections cleanly."""
+        if self.gemini is not None and hasattr(self.gemini, "close"):
+            self.gemini.close()
         self.memory.close()
-
-    def pop_tts_text(self, user_id: int, fallback: str) -> str:
-        """Return and clear the expressive TTS text (with audio tags) for the last reply."""
-        return self._last_tts_text.pop(user_id, fallback)
 
     def rebuild_index(self) -> None:
         """Rebuild the TF-IDF index from static intents and admin-taught Q&A entries."""
@@ -66,7 +86,7 @@ class JishukaEngine:
         self.index.fit(docs)
 
     def _display_name(self, user: dict[str, Any], facts: dict[str, str]) -> str:
-        return user.get("custom_name") or facts.get("name") or user.get("tg_name") or "Do'stim"
+        return str(user.get("custom_name") or facts.get("name") or user.get("tg_name") or "Do'stim")
 
     def _format_template(self, template: str, user: dict[str, Any], facts: dict[str, str]) -> str:
         name = self._display_name(user, facts)
@@ -91,7 +111,6 @@ class JishukaEngine:
         user: dict[str, Any],
         facts: dict[str, str],
     ) -> tuple[str, str | None]:
-        """Pick a formatted response that avoids repeating any recent bot reply."""
         rendered: list[tuple[str, str | None]] = []
         for item in candidates:
             if isinstance(item, dict):
@@ -127,7 +146,6 @@ class JishukaEngine:
         if not opener:
             return body
         formatted_opener = self._format_template(opener, user, facts)
-        # Avoid double greetings/emojis if body already starts with similar tone
         if body.startswith(formatted_opener[:5]):
             return body
         return f"{formatted_opener} {body}"
@@ -182,13 +200,49 @@ class JishukaEngine:
                 return "deny"
         return None
 
-    def reply(self, user_id: int, tg_name: str, text: str, is_group: bool = False) -> str:
-        """Process a user message, update memory/mood/affinity, and return Jishuka's reply."""
-        user = self.memory.get_or_create_user(user_id, tg_name)
-        facts = self.memory.get_facts(user_id)
-        is_owner = user_id in self.owner_ids
+    def should_send_voice(
+        self,
+        text: str,
+        mood: str,
+        input_was_voice: bool,
+        voice_mode: str = "auto",
+        is_group: bool = False,
+    ) -> bool:
+        """Decide naturally whether this reply should be sent as a voice note or text."""
+        mode = (voice_mode or "auto").lower()
+        if mode == "off":
+            return False
+        if mode == "on":
+            return True
+        if input_was_voice:
+            return True
+        if is_group:
+            return False
+        if len(text.strip()) <= 22:
+            return False
+        if mood in {"flirty", "warm"} and len(text.strip()) >= 28:
+            return True
+        return len(text.strip()) >= 48 and random.random() < 0.65
 
-        # 1. Extract & store new facts
+    def reply_rich(
+        self,
+        user_id: int,
+        tg_name: str,
+        text: str,
+        chat_id: int = 0,
+        is_group: bool = False,
+        voice_mode: str = "auto",
+    ) -> ReplyResult:
+        """Process a user message with 3-layer memory and return structured ReplyResult."""
+        ctx = self.memory.get_turn_context(user_id, tg_name, chat_id=chat_id, msg_limit=12)
+        user = ctx["user"]
+        facts = ctx["facts"]
+        episodic_rows = ctx["episodic"]
+        history = ctx["messages"]
+        is_owner = user_id in self.owner_ids
+        now_iso = _utc_now()
+
+        # 1. Extract & store deterministic facts
         extracted = extract_facts(text)
         for key, value in extracted.items():
             self.memory.set_fact(user_id, key, value)
@@ -197,61 +251,88 @@ class JishukaEngine:
                 self.memory.update_user(user_id, custom_name=value)
                 user["custom_name"] = value
 
-        # 2. Sentiment & NLU scoring
+        display_name = self._display_name(user, facts)
         sentiment, _ = analyze_sentiment(text)
         scores = self.index.query(text)
+        next_count = int(user.get("message_count", 0)) + 1
 
-        # 3. Admin-taught /teach overrides take priority over everything
+        # 2. Admin-taught /teach overrides take priority
         learned_matches = [(lbl, sc) for lbl, sc in scores if lbl.startswith("learned:") and sc >= LEARNED_THRESHOLD]
         if learned_matches:
             best_label, _ = learned_matches[0]
             raw_learned = self._learned_map[best_label]
             response_text = self._format_template(raw_learned, user, facts)
-            chosen_intent = best_label
-            new_affinity, new_mood = self._update_emotion_and_affinity(user, sentiment, chosen_intent)
+            new_affinity, new_mood = self._update_emotion_and_affinity(user, sentiment, best_label)
             self.memory.update_user(
                 user_id,
                 affinity=new_affinity,
                 mood=new_mood,
                 pending_context=None,
-                message_count=int(user.get("message_count", 0)) + 1,
+                message_count=next_count,
+                last_user_msg_at=now_iso,
+                proactive_streak=0,
             )
-            self.memory.add_message(user_id, "user", text, chosen_intent)
-            self.memory.add_message(user_id, "bot", response_text, chosen_intent)
-            return response_text
+            self.memory.add_message(user_id, "user", text, best_label, chat_id=chat_id)
+            self.memory.add_message(user_id, "bot", response_text, best_label, chat_id=chat_id)
+            return ReplyResult(
+                text=response_text,
+                voice_script=response_text,
+                mood=new_mood,
+                send_voice=self.should_send_voice(response_text, new_mood, False, voice_mode, is_group),
+                is_owner=is_owner,
+                user_name=display_name,
+                message_count=next_count,
+            )
 
-        # 4. Hybrid Gemini AI mode (if configured), falling back to local NLP on failure
+        # 3. Hybrid Gemini AI mode
         if self.gemini is not None:
             new_affinity, new_mood = self._update_emotion_and_affinity(user, sentiment, None)
             mood_label = str(MOODS.get(new_mood, MOODS["playful"])["label"])
-            history = self.memory.get_recent_messages(user_id, limit=10)
+            episodic_list = [str(row["event_text"]) for row in episodic_rows]
+            summary = str(user.get("summary") or "")
             system_prompt = build_system_prompt(
-                user_name=self._display_name(user, facts),
+                user_name=display_name,
                 rank=get_rank(new_affinity),
                 affinity=new_affinity,
                 mood_label=mood_label,
                 facts=facts,
                 is_owner=is_owner,
                 is_group=is_group,
+                summary=summary,
+                episodic_memories=episodic_list,
             )
             gemini_reply = self.gemini.generate_reply(system_prompt, history, text)
             if gemini_reply:
-                ai_mood, raw_reply = parse_mood_tag(gemini_reply)
+                parsed = parse_dual_reply(gemini_reply)
+                ai_mood = parsed["mood"]
                 final_mood = ai_mood if (ai_mood and ai_mood in MOODS) else new_mood
-                self._last_tts_text[user_id] = raw_reply
-                clean_reply = strip_audio_tags(raw_reply) or raw_reply
+                visible_text = str(parsed["text"])
+                voice_script = str(parsed["voice_script"])
+                reaction = parsed["reaction"]
+
                 self.memory.update_user(
                     user_id,
                     affinity=new_affinity,
                     mood=final_mood,
                     pending_context=None,
-                    message_count=int(user.get("message_count", 0)) + 1,
+                    message_count=next_count,
+                    last_user_msg_at=now_iso,
+                    proactive_streak=0,
                 )
-                self.memory.add_message(user_id, "user", text, "gemini")
-                self.memory.add_message(user_id, "bot", clean_reply, "gemini")
-                return clean_reply
+                self.memory.add_message(user_id, "user", text, "gemini", chat_id=chat_id)
+                self.memory.add_message(user_id, "bot", visible_text, "gemini", chat_id=chat_id)
+                return ReplyResult(
+                    text=visible_text,
+                    voice_script=voice_script,
+                    mood=final_mood,
+                    send_voice=self.should_send_voice(visible_text, final_mood, False, voice_mode, is_group),
+                    reaction=reaction,
+                    is_owner=is_owner,
+                    user_name=display_name,
+                    message_count=next_count,
+                )
 
-        # 5. Check pending multi-turn context in local NLP mode
+        # 4. Local NLP Fallback Mode
         pending_ctx = user.get("pending_context")
         recent_bot = self.memory.get_recent_bot_responses(user_id, limit=5)
 
@@ -267,14 +348,11 @@ class JishukaEngine:
                 chosen_intent = f"context:{pending_ctx}:{decision}"
                 new_pending = None
 
-        # 6. Built-in Intents (>= INTENT_THRESHOLD)
         if response_text is None:
             intent_matches = [(lbl, sc) for lbl, sc in scores if lbl.startswith("intent:") and sc >= INTENT_THRESHOLD]
-
             if intent_matches:
                 best_label, best_score = intent_matches[0]
                 intent_name = best_label.split(":", 1)[1]
-                # If user specifically introduced their name and intent wasn't a strong explicit match
                 if "name" in extracted and intent_name != "greeting" and best_score < 0.60:
                     response_text = (
                         f"Tanishganimdan juda xursandman, {extracted['name']}! 🏹 "
@@ -287,11 +365,9 @@ class JishukaEngine:
                     chosen_intent = intent_name
                     new_pending = follow_up
 
-                    # Prepend a brief name acknowledgment if they just told us their name during a greeting
                     if "name" in extracted and intent_name == "greeting":
                         body = f"Tanishganimdan xursandman, {extracted['name']}! " + body
 
-                    # Update mood/affinity before applying mood opener on normal non-greeting intents
                     new_affinity, new_mood = self._update_emotion_and_affinity(user, sentiment, chosen_intent)
                     allow_opener = intent_name not in {"greeting", "farewell", "ask_name_recall"} and random.random() < 0.45
                     response_text = self._apply_mood_opener(body, new_mood, user, facts, allow_opener=allow_opener)
@@ -300,13 +376,22 @@ class JishukaEngine:
                         affinity=new_affinity,
                         mood=new_mood,
                         pending_context=new_pending,
-                        message_count=int(user.get("message_count", 0)) + 1,
+                        message_count=next_count,
+                        last_user_msg_at=now_iso,
+                        proactive_streak=0,
                     )
-                    self.memory.add_message(user_id, "user", text, chosen_intent)
-                    self.memory.add_message(user_id, "bot", response_text, chosen_intent)
-                    return response_text
+                    self.memory.add_message(user_id, "user", text, chosen_intent, chat_id=chat_id)
+                    self.memory.add_message(user_id, "bot", response_text, chosen_intent, chat_id=chat_id)
+                    return ReplyResult(
+                        text=response_text,
+                        voice_script=response_text,
+                        mood=new_mood,
+                        send_voice=self.should_send_voice(response_text, new_mood, False, voice_mode, is_group),
+                        is_owner=is_owner,
+                        user_name=display_name,
+                        message_count=next_count,
+                    )
 
-        # 5. If facts were extracted on a message that didn't hit any intent strongly
         if response_text is None and extracted:
             parts: list[str] = []
             if "name" in extracted:
@@ -318,40 +403,59 @@ class JishukaEngine:
             response_text = " ".join(parts)
             chosen_intent = "fact:learned"
 
-        # 6. Fallback + unknown log
         if response_text is None:
             self.memory.log_unknown(user_id, text)
             response_text, _ = self._pick_non_repeating(FALLBACK_RESPONSES, recent_bot, user, facts)
             chosen_intent = "fallback"
 
-        # 7. Persist state and conversation logs
         new_affinity, new_mood = self._update_emotion_and_affinity(user, sentiment, chosen_intent)
         self.memory.update_user(
             user_id,
             affinity=new_affinity,
             mood=new_mood,
             pending_context=new_pending,
-            message_count=int(user.get("message_count", 0)) + 1,
+            message_count=next_count,
+            last_user_msg_at=now_iso,
+            proactive_streak=0,
         )
-        self.memory.add_message(user_id, "user", text, chosen_intent)
-        self.memory.add_message(user_id, "bot", response_text, chosen_intent)
-        return response_text
+        self.memory.add_message(user_id, "user", text, chosen_intent, chat_id=chat_id)
+        self.memory.add_message(user_id, "bot", response_text, chosen_intent, chat_id=chat_id)
+        return ReplyResult(
+            text=response_text,
+            voice_script=response_text,
+            mood=new_mood,
+            send_voice=self.should_send_voice(response_text, new_mood, False, voice_mode, is_group),
+            is_owner=is_owner,
+            user_name=display_name,
+            message_count=next_count,
+        )
 
-    def reply_media(
+    def reply(self, user_id: int, tg_name: str, text: str, chat_id: int = 0, is_group: bool = False) -> str:
+        """Backward-compatible text-only reply wrapper."""
+        return self.reply_rich(user_id, tg_name, text, chat_id=chat_id, is_group=is_group).text
+
+    def reply_media_rich(
         self,
         user_id: int,
         tg_name: str,
         media_bytes: bytes,
         media_mime: str,
         caption: str = "",
+        chat_id: int = 0,
         is_group: bool = False,
-    ) -> str:
-        """Process an image or voice message via Gemini multimodal and log it to memory."""
-        user = self.memory.get_or_create_user(user_id, tg_name)
-        facts = self.memory.get_facts(user_id)
+        voice_mode: str = "auto",
+    ) -> ReplyResult:
+        """Process an image or voice message via Gemini multimodal, preserving media summary in memory."""
+        ctx = self.memory.get_turn_context(user_id, tg_name, chat_id=chat_id, msg_limit=12)
+        user = ctx["user"]
+        facts = ctx["facts"]
+        episodic_rows = ctx["episodic"]
+        history = ctx["messages"]
         is_owner = user_id in self.owner_ids
         is_audio = media_mime.startswith("audio/")
         media_tag = "[Ovozli xabar]" if is_audio else "[Rasm]"
+        now_iso = _utc_now()
+        next_count = int(user.get("message_count", 0)) + 1
 
         if caption.strip():
             extracted = extract_facts(caption)
@@ -362,6 +466,7 @@ class JishukaEngine:
                     self.memory.update_user(user_id, custom_name=value)
                     user["custom_name"] = value
 
+        display_name = self._display_name(user, facts)
         new_affinity = min(100, int(user.get("affinity", 10)) + 2)
         new_mood = str(user.get("mood", "playful"))
         if new_mood == "annoyed":
@@ -373,64 +478,230 @@ class JishukaEngine:
                 if is_audio
                 else "Rasm yuboribsan-a! Lekin hozir rasmlarni ko'radigan ko'zim (Gemini) o'chiq ekan 😅"
             )
-            self.memory.add_message(user_id, "user", f"{media_tag} {caption}".strip(), "media_fallback")
-            self.memory.add_message(user_id, "bot", fallback, "media_fallback")
-            return fallback
+            self.memory.add_message(user_id, "user", f"{media_tag} {caption}".strip(), "media_fallback", chat_id=chat_id)
+            self.memory.add_message(user_id, "bot", fallback, "media_fallback", chat_id=chat_id)
+            return ReplyResult(
+                text=fallback,
+                voice_script=fallback,
+                mood=new_mood,
+                send_voice=False,
+                is_owner=is_owner,
+                user_name=display_name,
+                message_count=next_count,
+            )
 
         if caption.strip():
             prompt_text = (
                 f"Foydalanuvchi senga {'ovozli xabar' if is_audio else 'rasm'} yubordi va izoh qoldirdi: '{caption.strip()}'. "
-                "Shunga Jishuka sifatida tabiiy javob ber."
+                "Shunga Jishuka sifatida tabiiy javob ber va <media_note>...</media_note> qo'sh."
             )
         elif is_audio:
-            prompt_text = "Foydalanuvchi senga ovozli xabar yubordi. Uni tinglab, Jishuka sifatida tabiiy va qisqa javob ber."
+            prompt_text = (
+                "Foydalanuvchi senga ovozli xabar yubordi. Uni tinglab Jishuka sifatida tabiiy javob ber "
+                "va ovozda nima deyilganini 1 gapda <media_note>...</media_note> ichiga yoz."
+            )
         else:
-            prompt_text = "Foydalanuvchi senga rasm yubordi. Rasmga qarab Jishuka sifatida tabiiy va qisqa izoh ber."
+            prompt_text = (
+                "Foydalanuvchi senga rasm yubordi. Rasmga qarab Jishuka sifatida tabiiy izoh ber "
+                "va rasmda nima borligini 1 gapda <media_note>...</media_note> ichiga yoz."
+            )
 
         mood_label = str(MOODS.get(new_mood, MOODS["playful"])["label"])
-        history = self.memory.get_recent_messages(user_id, limit=10)
+        episodic_list = [str(row["event_text"]) for row in episodic_rows]
+        summary = str(user.get("summary") or "")
         system_prompt = build_system_prompt(
-            user_name=self._display_name(user, facts),
+            user_name=display_name,
             rank=get_rank(new_affinity),
             affinity=new_affinity,
             mood_label=mood_label,
             facts=facts,
             is_owner=is_owner,
             is_group=is_group,
+            summary=summary,
+            episodic_memories=episodic_list,
         )
 
-        reply = self.gemini.generate_reply(
+        raw_reply = self.gemini.generate_reply(
             system_prompt,
             history,
             prompt_text,
             media_bytes=media_bytes,
             media_mime=media_mime,
         )
+
         final_mood = new_mood
-        if reply:
-            ai_mood, raw_reply = parse_mood_tag(reply)
-            if ai_mood and ai_mood in MOODS:
-                final_mood = ai_mood
-            self._last_tts_text[user_id] = raw_reply
-            reply = strip_audio_tags(raw_reply) or raw_reply
+        reaction: str | None = None
+        media_note: str | None = None
+        if raw_reply:
+            parsed = parse_dual_reply(raw_reply)
+            if parsed["mood"] and parsed["mood"] in MOODS:
+                final_mood = parsed["mood"]
+            visible_text = str(parsed["text"])
+            voice_script = str(parsed["voice_script"])
+            reaction = parsed["reaction"]
+            media_note = parsed["media_note"]
         else:
-            reply = (
+            visible_text = (
                 "Kechirasan, ovozli xabaringni yaxshi eshitolmay qoldim, yana bir yubor yoki yozib qo'y-chi!"
                 if is_audio
                 else "Voy, rasmni ochishda nimadir xato bo'ldi shekilli, yana bir tashlab ko'r-chi!"
             )
+            voice_script = visible_text
 
-        user_log = f"{media_tag} {caption}".strip()
+        note_suffix = f" — {media_note}" if media_note else ""
+        user_log = f"{media_tag} {caption}{note_suffix}".strip()
         self.memory.update_user(
             user_id,
             affinity=new_affinity,
             mood=final_mood,
             pending_context=None,
-            message_count=int(user.get("message_count", 0)) + 1,
+            message_count=next_count,
+            last_user_msg_at=now_iso,
+            proactive_streak=0,
         )
-        self.memory.add_message(user_id, "user", user_log, "gemini_media")
-        self.memory.add_message(user_id, "bot", reply, "gemini_media")
-        return reply
+        self.memory.add_message(user_id, "user", user_log, "gemini_media", chat_id=chat_id)
+        self.memory.add_message(user_id, "bot", visible_text, "gemini_media", chat_id=chat_id)
+        return ReplyResult(
+            text=visible_text,
+            voice_script=voice_script,
+            mood=final_mood,
+            send_voice=self.should_send_voice(visible_text, final_mood, is_audio, voice_mode, is_group),
+            reaction=reaction,
+            is_owner=is_owner,
+            user_name=display_name,
+            message_count=next_count,
+        )
+
+    def reply_media(
+        self,
+        user_id: int,
+        tg_name: str,
+        media_bytes: bytes,
+        media_mime: str,
+        caption: str = "",
+        chat_id: int = 0,
+        is_group: bool = False,
+    ) -> str:
+        """Backward-compatible multimodal reply wrapper."""
+        return self.reply_media_rich(
+            user_id, tg_name, media_bytes, media_mime, caption=caption, chat_id=chat_id, is_group=is_group
+        ).text
+
+    def refresh_memory_background(self, user_id: int, chat_id: int = 0) -> None:
+        """Run Gemini JSON memory extraction in background to update facts, episodic events, and summary."""
+        if self.gemini is None:
+            return
+        try:
+            ctx = self.memory.get_turn_context(user_id, "", chat_id=chat_id, msg_limit=14)
+            user = ctx["user"]
+            facts = ctx["facts"]
+            messages = ctx["messages"]
+            summary = str(user.get("summary") or "")
+            delta = self.gemini.extract_memory_delta(messages, facts, summary, current_utc_iso=_utc_now())
+            if not delta:
+                return
+
+            new_facts = delta.get("facts")
+            if isinstance(new_facts, dict):
+                for k, v in new_facts.items():
+                    ks = str(k).strip()[:40]
+                    vs = str(v).strip()[:120]
+                    if ks and vs:
+                        self.memory.set_fact(user_id, ks, vs)
+
+            events = delta.get("events")
+            if isinstance(events, list):
+                for ev in events:
+                    if isinstance(ev, dict):
+                        ev_text = str(ev.get("event_text", "")).strip()[:200]
+                        follow_up = ev.get("follow_up_at")
+                        follow_iso = str(follow_up).strip() if follow_up and str(follow_up).lower() != "null" else None
+                        if ev_text:
+                            self.memory.add_episodic_memory(user_id, ev_text, follow_up_at=follow_iso)
+
+            new_summary = str(delta.get("summary") or "").strip()
+            if new_summary:
+                self.memory.update_user(user_id, summary=new_summary[:600])
+        except Exception as err:
+            logger.warning("refresh_memory_background failed: %s", err)
+
+    def generate_proactive_message(
+        self,
+        user_id: int,
+        reason: str,
+        event_text: str = "",
+        voice_mode: str = "auto",
+    ) -> ReplyResult | None:
+        """Generate a natural unprompted check-in or event follow-up message from Jishuka."""
+        if self.gemini is None:
+            return None
+        ctx = self.memory.get_turn_context(user_id, "", chat_id=user_id, msg_limit=8)
+        user = ctx["user"]
+        facts = ctx["facts"]
+        history = ctx["messages"]
+        episodic_rows = ctx["episodic"]
+        is_owner = user_id in self.owner_ids
+        display_name = self._display_name(user, facts)
+        mood = str(user.get("mood", "playful"))
+        mood_label = str(MOODS.get(mood, MOODS["playful"])["label"])
+
+        if reason == "follow_up" and event_text:
+            instruction = (
+                f"Foydalanuvchi avval shu voqeani aytgandi: '{event_text}'. "
+                "Endi shu haqida o'zing birinchi bo'lib iliq va tabiiy so'ra ('Nima bo'ldi?', 'Tinchmi?' uslubida)."
+            )
+        else:
+            instruction = (
+                "Ancha vaqtdan beri jim bo'lib ketdi. Sog'inib yoki hol-ahvol so'rab, "
+                "o'zing birinchi bo'lib qisqa, tirik va samimiy xabar yoz."
+            )
+
+        system_prompt = build_system_prompt(
+            user_name=display_name,
+            rank=get_rank(int(user.get("affinity", 10))),
+            affinity=int(user.get("affinity", 10)),
+            mood_label=mood_label,
+            facts=facts,
+            is_owner=is_owner,
+            is_group=False,
+            summary=str(user.get("summary") or ""),
+            episodic_memories=[str(r["event_text"]) for r in episodic_rows],
+        )
+        raw_reply = self.gemini.generate_reply(system_prompt, history, instruction)
+        if not raw_reply:
+            return None
+
+        parsed = parse_dual_reply(raw_reply)
+        final_mood = parsed["mood"] if (parsed["mood"] and parsed["mood"] in MOODS) else mood
+        visible_text = str(parsed["text"])
+        voice_script = str(parsed["voice_script"])
+        now_iso = _utc_now()
+
+        self.memory.update_user(
+            user_id,
+            mood=final_mood,
+            last_proactive_at=now_iso,
+            proactive_streak=int(user.get("proactive_streak", 0)) + 1,
+        )
+        self.memory.add_message(user_id, "bot", visible_text, f"proactive:{reason}", chat_id=user_id)
+        return ReplyResult(
+            text=visible_text,
+            voice_script=voice_script,
+            mood=final_mood,
+            send_voice=self.should_send_voice(visible_text, final_mood, False, voice_mode, False),
+            is_owner=is_owner,
+            user_name=display_name,
+            message_count=int(user.get("message_count", 0)),
+        )
+
+    def get_memories_overview(self, user_id: int, tg_name: str = "Foydalanuvchi") -> dict[str, Any]:
+        """Return all 3 memory layers (facts, summary, episodic memories) for /memories."""
+        ctx = self.memory.get_turn_context(user_id, tg_name, chat_id=user_id, msg_limit=1)
+        return {
+            "facts": ctx["facts"],
+            "summary": str(ctx["user"].get("summary") or ""),
+            "episodic": ctx["episodic"],
+        }
 
     def teach(self, pattern: str, response: str, admin_id: int) -> None:
         """Teach Jishuka a new pattern-response pair at runtime."""

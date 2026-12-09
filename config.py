@@ -25,6 +25,13 @@ def _parse_port(raw: str) -> int | None:
     return None
 
 
+def _parse_bool(raw: str, default: bool = True) -> bool:
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return default
+    return cleaned in {"1", "true", "yes", "on"}
+
+
 @dataclass(frozen=True)
 class Config:
     """Runtime settings for the Jishuka Telegram bot."""
@@ -40,6 +47,11 @@ class Config:
     elevenlabs_api_key: str
     elevenlabs_voice_id: str
     elevenlabs_model: str
+    webhook_url: str
+    webhook_secret: str
+    timezone: str
+    voice_mode: str
+    proactive_enabled: bool
     port: int | None
 
 
@@ -57,5 +69,10 @@ def load_config() -> Config:
         elevenlabs_api_key=os.getenv("ELEVENLABS_API_KEY", "").strip(),
         elevenlabs_voice_id=os.getenv("ELEVENLABS_VOICE_ID", "EXAVITQu4vr4xnSDxMaL").strip() or "EXAVITQu4vr4xnSDxMaL",
         elevenlabs_model=os.getenv("ELEVENLABS_MODEL", "eleven_v4").strip() or "eleven_v4",
+        webhook_url=os.getenv("WEBHOOK_URL", "").strip().rstrip("/"),
+        webhook_secret=os.getenv("WEBHOOK_SECRET", "").strip(),
+        timezone=os.getenv("BOT_TIMEZONE", "Asia/Tashkent").strip() or "Asia/Tashkent",
+        voice_mode=os.getenv("VOICE_MODE", "auto").strip().lower() or "auto",
+        proactive_enabled=_parse_bool(os.getenv("PROACTIVE_ENABLED", "true"), default=True),
         port=_parse_port(os.getenv("PORT", "")),
     )

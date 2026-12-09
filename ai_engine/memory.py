@@ -1,4 +1,4 @@
-"""Dual-backend (PostgreSQL via pg8000 or SQLite) persistence layer for Jishuka memory."""
+"""Dual-backend (PostgreSQL via pg8000 or SQLite) 3-layer persistence with write-through caching."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ def _utc_now() -> str:
 
 
 class MemoryStore:
-    """Manages SQLite or PostgreSQL storage for Jishuka's per-user memory and self-learning Q&A."""
+    """Manages SQLite or PostgreSQL storage for Jishuka's 3-layer memory, caching, and settings."""
 
     def __init__(self, db_path: str = "data/jishuka.db", database_url: str = "") -> None:
         self.db_path = db_path
@@ -28,6 +28,8 @@ class MemoryStore:
         self.db_backend = "PostgreSQL" if self.is_postgres else "SQLite"
         self._lock = threading.RLock()
         self._conn: Any = None
+        self._admins_cache: set[int] | None = None
+        self._settings_cache: dict[str, str] | None = None
         self._connect()
         self._init_schema()
 
@@ -138,6 +140,10 @@ class MemoryStore:
                     raise
         return []
 
+    def _sqlite_columns(self, table: str) -> set[str]:
+        rows = self._fetchall(f"PRAGMA table_info({table})")
+        return {str(r["name"]) for r in rows}
+
     def _init_schema(self) -> None:
         if self.is_postgres:
             stmts = [
@@ -150,6 +156,10 @@ class MemoryStore:
                     mood TEXT DEFAULT 'playful',
                     pending_context TEXT,
                     message_count INTEGER DEFAULT 0,
+                    summary TEXT,
+                    last_user_msg_at TEXT,
+                    last_proactive_at TEXT,
+                    proactive_streak INTEGER DEFAULT 0,
                     updated_at TEXT
                 )
                 """,
@@ -165,6 +175,7 @@ class MemoryStore:
                 CREATE TABLE IF NOT EXISTS messages (
                     id SERIAL PRIMARY KEY,
                     user_id BIGINT NOT NULL,
+                    chat_id BIGINT DEFAULT 0,
                     role TEXT NOT NULL,
                     text TEXT NOT NULL,
                     intent TEXT,
@@ -201,6 +212,23 @@ class MemoryStore:
                     value TEXT NOT NULL
                 )
                 """,
+                """
+                CREATE TABLE IF NOT EXISTS episodic_memories (
+                    id SERIAL PRIMARY KEY,
+                    user_id BIGINT NOT NULL,
+                    event_text TEXT NOT NULL,
+                    follow_up_at TEXT,
+                    done INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL
+                )
+                """,
+                # Safe migrations for pre-existing tables
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS summary TEXT",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_user_msg_at TEXT",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_proactive_at TEXT",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS proactive_streak INTEGER DEFAULT 0",
+                "ALTER TABLE messages ADD COLUMN IF NOT EXISTS chat_id BIGINT DEFAULT 0",
+                "CREATE INDEX IF NOT EXISTS idx_messages_user_chat_id ON messages (user_id, chat_id, id DESC)",
             ]
             for stmt in stmts:
                 self._exec(stmt)
@@ -217,6 +245,10 @@ class MemoryStore:
                             mood TEXT DEFAULT 'playful',
                             pending_context TEXT,
                             message_count INTEGER DEFAULT 0,
+                            summary TEXT,
+                            last_user_msg_at TEXT,
+                            last_proactive_at TEXT,
+                            proactive_streak INTEGER DEFAULT 0,
                             updated_at TEXT
                         );
 
@@ -230,6 +262,7 @@ class MemoryStore:
                         CREATE TABLE IF NOT EXISTS messages (
                             id INTEGER PRIMARY KEY AUTOINCREMENT,
                             user_id INTEGER NOT NULL,
+                            chat_id INTEGER DEFAULT 0,
                             role TEXT NOT NULL,
                             text TEXT NOT NULL,
                             intent TEXT,
@@ -261,8 +294,35 @@ class MemoryStore:
                             key TEXT PRIMARY KEY,
                             value TEXT NOT NULL
                         );
+
+                        CREATE TABLE IF NOT EXISTS episodic_memories (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            user_id INTEGER NOT NULL,
+                            event_text TEXT NOT NULL,
+                            follow_up_at TEXT,
+                            done INTEGER DEFAULT 0,
+                            created_at TEXT NOT NULL
+                        );
                         """
                     )
+
+                user_cols = self._sqlite_columns("users")
+                for col_name, col_def in (
+                    ("summary", "TEXT"),
+                    ("last_user_msg_at", "TEXT"),
+                    ("last_proactive_at", "TEXT"),
+                    ("proactive_streak", "INTEGER DEFAULT 0"),
+                ):
+                    if col_name not in user_cols:
+                        self._exec(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
+
+                msg_cols = self._sqlite_columns("messages")
+                if "chat_id" not in msg_cols:
+                    self._exec("ALTER TABLE messages ADD COLUMN chat_id INTEGER DEFAULT 0")
+
+                self._exec(
+                    "CREATE INDEX IF NOT EXISTS idx_messages_user_chat_id ON messages (user_id, chat_id, id DESC)"
+                )
 
     def close(self) -> None:
         """Close the database connection cleanly."""
@@ -278,8 +338,8 @@ class MemoryStore:
             now = _utc_now()
             self._exec(
                 """
-                INSERT INTO users (user_id, tg_name, custom_name, affinity, mood, pending_context, message_count, updated_at)
-                VALUES (?, ?, NULL, 10, 'playful', NULL, 0, ?)
+                INSERT INTO users (user_id, tg_name, custom_name, affinity, mood, pending_context, message_count, proactive_streak, updated_at)
+                VALUES (?, ?, NULL, 10, 'playful', NULL, 0, 0, ?)
                 """,
                 (user_id, tg_name, now),
             )
@@ -295,7 +355,18 @@ class MemoryStore:
 
     def update_user(self, user_id: int, **fields: Any) -> None:
         """Update allowed columns on the users table."""
-        allowed = {"tg_name", "custom_name", "affinity", "mood", "pending_context", "message_count"}
+        allowed = {
+            "tg_name",
+            "custom_name",
+            "affinity",
+            "mood",
+            "pending_context",
+            "message_count",
+            "summary",
+            "last_user_msg_at",
+            "last_proactive_at",
+            "proactive_streak",
+        }
         updates = {k: v for k, v in fields.items() if k in allowed}
         if not updates:
             return
@@ -320,21 +391,59 @@ class MemoryStore:
         rows = self._fetchall("SELECT key, value FROM facts WHERE user_id = ?", (user_id,))
         return {str(row["key"]): str(row["value"]) for row in rows}
 
-    def add_message(self, user_id: int, role: str, text: str, intent: str | None = None) -> None:
-        """Append a message to conversation history."""
+    def add_message(
+        self,
+        user_id: int,
+        role: str,
+        text: str,
+        intent: str | None = None,
+        chat_id: int = 0,
+    ) -> None:
+        """Append a message to conversation history scoped by user_id and chat_id."""
         self._exec(
-            "INSERT INTO messages (user_id, role, text, intent, created_at) VALUES (?, ?, ?, ?, ?)",
-            (user_id, role, text, intent, _utc_now()),
+            "INSERT INTO messages (user_id, chat_id, role, text, intent, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (user_id, chat_id, role, text, intent, _utc_now()),
         )
 
-    def get_recent_messages(self, user_id: int, limit: int = 10) -> list[dict[str, Any]]:
-        """Return the most recent messages in chronological order."""
-        rows = self._fetchall(
-            "SELECT role, text, intent, created_at FROM messages WHERE user_id = ? ORDER BY id DESC LIMIT ?",
-            (user_id, limit),
-        )
+    def get_recent_messages(
+        self,
+        user_id: int,
+        limit: int = 12,
+        chat_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return the most recent messages in chronological order (optionally scoped to chat_id)."""
+        if chat_id is None:
+            rows = self._fetchall(
+                "SELECT role, text, intent, chat_id, created_at FROM messages WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                (user_id, limit),
+            )
+        else:
+            rows = self._fetchall(
+                "SELECT role, text, intent, chat_id, created_at FROM messages WHERE user_id = ? AND COALESCE(chat_id, 0) = ? ORDER BY id DESC LIMIT ?",
+                (user_id, chat_id, limit),
+            )
         rows.reverse()
         return rows
+
+    def get_turn_context(
+        self,
+        user_id: int,
+        tg_name: str,
+        chat_id: int = 0,
+        msg_limit: int = 12,
+    ) -> dict[str, Any]:
+        """Fetch user, facts, active episodic memories, and recent messages under one lock acquisition."""
+        with self._lock:
+            user = self.get_or_create_user(user_id, tg_name)
+            facts = self.get_facts(user_id)
+            episodic = self.get_active_episodic_memories(user_id, limit=6)
+            messages = self.get_recent_messages(user_id, limit=msg_limit, chat_id=chat_id)
+            return {
+                "user": user,
+                "facts": facts,
+                "episodic": episodic,
+                "messages": messages,
+            }
 
     def get_recent_bot_responses(self, user_id: int, limit: int = 5) -> list[str]:
         """Return the last N bot responses to avoid repetitive replies."""
@@ -343,6 +452,70 @@ class MemoryStore:
             (user_id, limit),
         )
         return [str(row["text"]) for row in rows]
+
+    def add_episodic_memory(
+        self,
+        user_id: int,
+        event_text: str,
+        follow_up_at: str | None = None,
+    ) -> None:
+        """Store an episodic memory / upcoming event, avoiding exact duplicate active events."""
+        cleaned = event_text.strip()
+        if not cleaned:
+            return
+        existing = self._fetchone(
+            "SELECT id FROM episodic_memories WHERE user_id = ? AND done = 0 AND event_text = ?",
+            (user_id, cleaned),
+        )
+        if existing is not None:
+            if follow_up_at:
+                self._exec(
+                    "UPDATE episodic_memories SET follow_up_at = ? WHERE id = ?",
+                    (follow_up_at, existing["id"]),
+                )
+            return
+        self._exec(
+            "INSERT INTO episodic_memories (user_id, event_text, follow_up_at, done, created_at) VALUES (?, ?, ?, 0, ?)",
+            (user_id, cleaned, follow_up_at, _utc_now()),
+        )
+
+    def get_active_episodic_memories(self, user_id: int, limit: int = 8) -> list[dict[str, Any]]:
+        """Return active (not yet followed up / resolved) episodic memories."""
+        return self._fetchall(
+            "SELECT id, user_id, event_text, follow_up_at, created_at FROM episodic_memories WHERE user_id = ? AND done = 0 ORDER BY id DESC LIMIT ?",
+            (user_id, limit),
+        )
+
+    def get_due_followups(self, now_iso: str, limit: int = 5) -> list[dict[str, Any]]:
+        """Return episodic memories whose follow_up_at timestamp has arrived."""
+        return self._fetchall(
+            """
+            SELECT em.id, em.user_id, em.event_text, em.follow_up_at
+            FROM episodic_memories em
+            JOIN users u ON u.user_id = em.user_id
+            WHERE em.done = 0
+              AND em.follow_up_at IS NOT NULL
+              AND em.follow_up_at <= ?
+              AND COALESCE(u.proactive_streak, 0) < 1
+            ORDER BY em.follow_up_at ASC
+            LIMIT ?
+            """,
+            (now_iso, limit),
+        )
+
+    def mark_episodic_done(self, memory_id: int) -> None:
+        """Mark an episodic memory as followed-up."""
+        self._exec("UPDATE episodic_memories SET done = 1 WHERE id = ?", (memory_id,))
+
+    def get_proactive_candidates(self) -> list[dict[str, Any]]:
+        """Return users eligible for proactive check-ins (proactive_streak == 0)."""
+        return self._fetchall(
+            """
+            SELECT user_id, tg_name, custom_name, mood, last_user_msg_at, last_proactive_at, COALESCE(proactive_streak, 0) AS proactive_streak
+            FROM users
+            WHERE COALESCE(proactive_streak, 0) < 1
+            """
+        )
 
     def add_learned_qa(self, pattern: str, response: str, added_by: int) -> None:
         """Store a newly taught pattern-response pair."""
@@ -390,7 +563,7 @@ class MemoryStore:
         return [int(r["user_id"]) for r in rows]
 
     def add_admin(self, user_id: int, added_by: int) -> None:
-        """Persist a dynamically added admin ID."""
+        """Persist a dynamically added admin ID and update write-through cache."""
         self._exec(
             """
             INSERT INTO admins (user_id, added_by, created_at)
@@ -399,27 +572,40 @@ class MemoryStore:
             """,
             (user_id, added_by, _utc_now()),
         )
+        with self._lock:
+            if self._admins_cache is not None:
+                self._admins_cache.add(user_id)
 
     def remove_admin(self, user_id: int) -> bool:
-        """Remove a dynamically added admin ID, returning True if existed."""
+        """Remove a dynamically added admin ID and update cache, returning True if existed."""
         existing = self._fetchone("SELECT user_id FROM admins WHERE user_id = ?", (user_id,))
         if existing is None:
             return False
         self._exec("DELETE FROM admins WHERE user_id = ?", (user_id,))
+        with self._lock:
+            if self._admins_cache is not None:
+                self._admins_cache.discard(user_id)
         return True
 
     def get_db_admins(self) -> set[int]:
-        """Return all dynamically added admin IDs from the database."""
-        rows = self._fetchall("SELECT user_id FROM admins ORDER BY created_at ASC")
-        return {int(r["user_id"]) for r in rows}
+        """Return all dynamically added admin IDs using in-memory write-through cache."""
+        with self._lock:
+            if self._admins_cache is not None:
+                return set(self._admins_cache)
+            rows = self._fetchall("SELECT user_id FROM admins ORDER BY created_at ASC")
+            self._admins_cache = {int(r["user_id"]) for r in rows}
+            return set(self._admins_cache)
 
     def get_setting(self, key: str, default: str = "") -> str:
-        """Fetch a persisted bot setting value."""
-        row = self._fetchone("SELECT value FROM bot_settings WHERE key = ?", (key,))
-        return str(row["value"]) if row else default
+        """Fetch a persisted bot setting value using in-memory write-through cache."""
+        with self._lock:
+            if self._settings_cache is None:
+                rows = self._fetchall("SELECT key, value FROM bot_settings")
+                self._settings_cache = {str(r["key"]): str(r["value"]) for r in rows}
+            return self._settings_cache.get(key, default)
 
     def set_setting(self, key: str, value: str) -> None:
-        """Upsert a persisted bot setting value."""
+        """Upsert a persisted bot setting value and update write-through cache."""
         self._exec(
             """
             INSERT INTO bot_settings (key, value)
@@ -428,15 +614,21 @@ class MemoryStore:
             """,
             (key, value),
         )
+        with self._lock:
+            if self._settings_cache is None:
+                self._settings_cache = {}
+            self._settings_cache[key] = value
 
     def reset_user(self, user_id: int) -> None:
-        """Clear a user's facts, message history, and reset profile metrics."""
+        """Clear a user's facts, episodic memories, message history, and reset profile metrics."""
         self._exec("DELETE FROM facts WHERE user_id = ?", (user_id,))
+        self._exec("DELETE FROM episodic_memories WHERE user_id = ?", (user_id,))
         self._exec("DELETE FROM messages WHERE user_id = ?", (user_id,))
         self._exec(
             """
             UPDATE users
-            SET custom_name = NULL, affinity = 10, mood = 'playful', pending_context = NULL, message_count = 0, updated_at = ?
+            SET custom_name = NULL, affinity = 10, mood = 'playful', pending_context = NULL,
+                message_count = 0, summary = NULL, proactive_streak = 0, updated_at = ?
             WHERE user_id = ?
             """,
             (_utc_now(), user_id),
