@@ -331,7 +331,8 @@ class JishukaEngineTests(unittest.TestCase):
     def test_gemini_tts_anti_acting_and_tashkent_spoken(self) -> None:
         spoken = to_tashkent_spoken(
             "Men hozir senga xabarlarni qayerda yozishni biroz keyinroq aytaman, boshladingmi? "
-            "Erkalanib beramanki og'zing ochilib qoladi, charchoqlaring bir zumda chiqib ketadi."
+            "Erkalanib beramanki og'zing ochilib qoladi, charchoqlaring bir zumda chiqib ketadi. "
+            "Nimani etvopsan, aytib yubor va tashlab yubor."
         )
         self.assertIn("Man", spoken)
         self.assertIn("hozi", spoken)
@@ -346,6 +347,9 @@ class JishukaEngineTests(unittest.TestCase):
         self.assertIn("og'zin", spoken)
         self.assertIn("charchog'in", spoken)
         self.assertIn("darrov", spoken)
+        self.assertIn("etvossan", spoken)
+        self.assertIn("etvor", spoken)
+        self.assertIn("tashavor", spoken)
 
         gtts = GeminiTTS("fake-key", "Despina")
         try:

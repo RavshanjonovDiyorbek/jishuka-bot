@@ -55,13 +55,18 @@ def _case_repl(replacement: str):
 
 
 _TASHKENT_WHOLE_SWAPS: list[tuple[re.Pattern[str], Any]] = [
-    (re.compile(r"\bnima qilyapsan\b", re.IGNORECASE), _case_repl("nima qivosan")),
+    (re.compile(r"\bnima qilyapsan\b", re.IGNORECASE), _case_repl("nima qivossan")),
     (re.compile(r"\boz\s*gina shirin so'zlarim bilan\b", re.IGNORECASE), _case_repl("hozi")),
+    (re.compile(r"\bbo'lib qolgan edim\b", re.IGNORECASE), _case_repl("bo'p qoluvdim")),
+    (re.compile(r"\baytib yuboribman\b", re.IGNORECASE), _case_repl("etvoribman")),
+    (re.compile(r"\baytib yubor\b", re.IGNORECASE), _case_repl("etvor")),
+    (re.compile(r"\btashlab yubor\b", re.IGNORECASE), _case_repl("tashavor")),
+    (re.compile(r"\bqilib yubor\b", re.IGNORECASE), _case_repl("qivor")),
     (re.compile(r"\bbir zumda\b", re.IGNORECASE), _case_repl("darrov")),
     (re.compile(r"\bqistayverma\b", re.IGNORECASE), _case_repl("shoshiltiruvirma")),
     (re.compile(r"\bolib kel\b", re.IGNORECASE), _case_repl("obke")),
     (re.compile(r"\btashlayman\b", re.IGNORECASE), _case_repl("tashiman")),
-    (re.compile(r"\bqilyapsan\b", re.IGNORECASE), _case_repl("qivosan")),
+    (re.compile(r"\bqilyapsan\b", re.IGNORECASE), _case_repl("qivossan")),
     (re.compile(r"\bqilyapman\b", re.IGNORECASE), _case_repl("qivomman")),
     (re.compile(r"\bbo'lyapti\b", re.IGNORECASE), _case_repl("bo'votti")),
     (re.compile(r"\bbo'lopti\b", re.IGNORECASE), _case_repl("bo'pti")),
@@ -98,8 +103,9 @@ _TASHKENT_SUFFIX_SWAPS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"([a-zA-Z'ʻ]{2,})manki\b", re.IGNORECASE), r"\1man,"),
     (re.compile(r"([a-zA-Z'ʻ]{3,})sang-chi\b", re.IGNORECASE), r"\1senchi"),
     (re.compile(r"([a-zA-Z'ʻ]{3,})sang\b", re.IGNORECASE), r"\1sen"),
+    (re.compile(r"([a-zA-Z'ʻ]{2,})vopsan\b", re.IGNORECASE), r"\1vossan"),
     (re.compile(r"([a-zA-Z'ʻ]{2,})yapman\b", re.IGNORECASE), r"\1vomman"),
-    (re.compile(r"([a-zA-Z'ʻ]{2,})yapsan\b", re.IGNORECASE), r"\1vosan"),
+    (re.compile(r"([a-zA-Z'ʻ]{2,})yapsan\b", re.IGNORECASE), r"\1vossan"),
     (re.compile(r"([a-zA-Z'ʻ]{2,})yapti\b", re.IGNORECASE), r"\1votti"),
 ]
 
