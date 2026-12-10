@@ -74,6 +74,35 @@ class ChannelsAndNewsTests(unittest.TestCase):
         self.assertEqual(comment, "Zo'r fikr ekan!")
         stub.generate_reply.assert_called_once()
 
+    def test_generate_channel_comment_rich_multimodal_and_sticker(self) -> None:
+        self.engine.add_sticker("laugh", "CAACAgIAAxkBAAI_gif", 8822727448, media_type="animation")
+        stub = MagicMock()
+        stub.generate_reply.return_value = (
+            "[mood:playful] [react:😂] [sticker:laugh] Voy, bu GIF rosa kulgili chiqibdi-ku!\n"
+            "<voice>Voooy, bu GIF rosa kulgili chiqibdi-ku!</voice>"
+        )
+        self.engine.gemini = stub
+
+        res = self.engine.generate_channel_comment_rich(
+            post_text="",
+            channel_title="Zeno Kanal",
+            media_bytes=b"fake-gif",
+            media_mime="video/mp4",
+            media_kind="gif",
+            voice_mode="on",
+        )
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertEqual(res.mood, "playful")
+        self.assertEqual(res.reaction, "😂")
+        self.assertEqual(res.sticker_tag, "laugh")
+        self.assertTrue(res.send_voice)
+        self.assertIn("GIF rosa kulgili", res.text)
+        _, _, user_prompt = stub.generate_reply.call_args.args[:3]
+        self.assertIn("GIF animatsiya", user_prompt)
+        self.assertEqual(stub.generate_reply.call_args.kwargs.get("media_bytes"), b"fake-gif")
+        self.assertEqual(stub.generate_reply.call_args.kwargs.get("media_mime"), "video/mp4")
+
     def test_generate_daily_ai_news_uses_grounded_text(self) -> None:
         stub = MagicMock()
         stub.generate_grounded_text.return_value = (

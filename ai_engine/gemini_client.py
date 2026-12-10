@@ -178,12 +178,13 @@ def build_system_prompt(
     group_block = (
         "\nGURUH REJIMI:\n"
         "- Hozir Telegram guruhidasan. Javoblaring juda qisqa, chaqqon, hazilkash va joyiga tushadigan bo'lsin (1-2 gap).\n"
+        "- Guruhda ham o'zing xohlasang matn, <voice> (ovozli xabar), [react:emoji] va (mavjud bo'lsa) [sticker:tag] bilan bemalol jonli javob qaytar!\n"
         if is_group
         else ""
     )
 
     sticker_hint = (
-        "• Stiker/GIF qoidasi: Xaraktering va kayfiyatingga mos kelsa, har 3-5 xabarda bir marta (HAR XABARDA EMAS, tirik insondek tabiiy!) "
+        "• Stiker/GIF qoidasi: Xaraktering va kayfiyatingga mos kelsa, har 3-5 xabarda bir marta (HAR XABARDA EMAS — xohlasang matn yoki ovoz yoniga mos stiker/GIF qo'shib!) "
         f"faqat shulardan bitta teg qo'shishing mumkin: {', '.join(f'[sticker:{t}]' for t in sticker_tags)}.\n"
         if sticker_tags
         else ""

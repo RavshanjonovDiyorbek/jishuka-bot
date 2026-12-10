@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 from datetime import datetime, timezone
+from unittest.mock import patch
 
 from ai_engine import JishukaEngine
 from ai_engine.dashboard import _LOGIN_HTML, get_dashboard_token
@@ -310,6 +311,61 @@ class JishukaEngineTests(unittest.TestCase):
         self.assertTrue(self.engine.should_send_voice("Seni juda sog'inib ketdim-ku jonim!", "flirty", False, "auto"))
         self.assertFalse(self.engine.should_send_voice("Seni juda sog'inib ketdim-ku jonim!", "flirty", False, "off"))
         self.assertTrue(self.engine.should_send_voice("Ha", "playful", False, "on"))
+
+        # Group mode: no longer unconditionally disabled
+        self.assertFalse(self.engine.should_send_voice("Xo'p 😊", "playful", False, "auto", is_group=True))
+        self.assertTrue(self.engine.should_send_voice("Eshitdim", "playful", True, "auto", is_group=True))
+        with patch("ai_engine.engine.random.random", return_value=0.1):
+            self.assertTrue(
+                self.engine.should_send_voice(
+                    "Voy, guruhda ham gapirib tashlaysan-ku a!", "playful", False, "auto", is_group=True
+                )
+            )
+
+    def test_reply_media_rich_gif_and_sticker_kinds(self) -> None:
+        captured: list[tuple[bytes | None, str | None, str]] = []
+
+        class KindStubGemini:
+            model = "gemini-3.5-flash"
+
+            def generate_reply(
+                self,
+                system_prompt: str,
+                history: list[dict],
+                user_text: str,
+                media_bytes: bytes | None = None,
+                media_mime: str | None = None,
+            ) -> str:
+                captured.append((media_bytes, media_mime, user_text))
+                return "[mood:playful] [react:😂] Zo'r ekan-ku!"
+
+        eng = JishukaEngine(os.path.join(self.tmp_dir, "gif_sticker.db"))
+        try:
+            eng.gemini = KindStubGemini()  # type: ignore[assignment]
+            res_gif = eng.reply_media_rich(
+                22, "Zeno", b"gif-bytes", "video/mp4", "", chat_id=-1001, is_group=True, media_kind="gif"
+            )
+            self.assertEqual(res_gif.text, "Zo'r ekan-ku!")
+            res_st = eng.reply_media_rich(
+                22,
+                "Zeno",
+                b"webp-bytes",
+                "image/webp",
+                "emoji: 😂",
+                chat_id=-1001,
+                is_group=True,
+                media_kind="sticker",
+            )
+            self.assertEqual(res_st.text, "Zo'r ekan-ku!")
+            self.assertEqual(len(captured), 2)
+            self.assertIn("GIF animatsiya", captured[0][2])
+            self.assertEqual(captured[1][1], "image/webp")
+            history = eng.memory.get_recent_messages(22, limit=4, chat_id=-1001)
+            user_msgs = [h["text"] for h in history if h["role"] == "user"]
+            self.assertTrue(any(m.startswith("[GIF]") for m in user_msgs))
+            self.assertTrue(any(m.startswith("[Stiker]") for m in user_msgs))
+        finally:
+            eng.close()
 
     def test_episodic_memories_and_chat_separation(self) -> None:
         self.engine.memory.add_message(50, "user", "Shaxsiy sirim", "gemini", chat_id=50)

@@ -6,6 +6,7 @@ import asyncio
 import io
 import logging
 import sys
+import time
 from contextlib import suppress
 from typing import Any
 
@@ -171,7 +172,13 @@ def _is_group_chat(message: Message) -> bool:
     return message.chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}
 
 
-def _should_reply_in_group(message: Message, bot_id: int, bot_username: str) -> bool:
+def _should_reply_in_group(
+    message: Message,
+    bot_id: int,
+    bot_username: str,
+    is_managed_group: bool = False,
+    is_active_thread: bool = False,
+) -> bool:
     if not _is_group_chat(message):
         return True
     if (
@@ -185,7 +192,121 @@ def _should_reply_in_group(message: Message, bot_id: int, bot_username: str) -> 
         return True
     if bot_username and f"@{bot_username}" in content:
         return True
+    has_media = any(
+        getattr(message, attr, None) is not None
+        for attr in ("photo", "video", "video_note", "animation", "voice", "audio", "sticker")
+    )
+    if has_media and (
+        is_managed_group
+        or is_active_thread
+        or (message.reply_to_message is not None and bool(message.reply_to_message.is_automatic_forward))
+    ):
+        return True
+    if (
+        is_active_thread
+        and message.reply_to_message is not None
+        and bool(message.reply_to_message.is_automatic_forward)
+    ):
+        return True
     return False
+
+
+_MAX_MEDIA_BYTES = 20 * 1024 * 1024
+_ALLOWED_VIDEO_MIMES = {"video/mp4", "video/webm", "video/quicktime", "video/x-matroska", "image/gif"}
+_TEXT_DOC_EXTS = (".py", ".js", ".ts", ".json", ".txt", ".md", ".csv", ".html", ".css", ".sql", ".xml")
+
+
+async def _download_tg_bytes(bot: Bot, file_obj: Any, label: str) -> bytes | None:
+    try:
+        buf = io.BytesIO()
+        await bot.download(file_obj, destination=buf)
+        raw = buf.getvalue()
+        return raw if raw else None
+    except Exception as err:
+        logger.warning("%s download failed: %s", label, err)
+        return None
+
+
+async def _extract_message_media(bot: Bot, message: Message) -> tuple[bytes | None, str | None, str, str]:
+    """Download supported Telegram media (photo, GIF, video, video_note, voice, audio, sticker, doc)."""
+    if message.photo:
+        raw = await _download_tg_bytes(bot, message.photo[-1], "Photo")
+        return (raw, "image/jpeg" if raw else None, "photo", "")
+
+    if message.animation is not None:
+        anim = message.animation
+        if (anim.file_size or 0) > _MAX_MEDIA_BYTES:
+            return (None, None, "gif", "too_large")
+        mime = str(getattr(anim, "mime_type", "") or "").lower().strip()
+        media_mime = mime if mime in _ALLOWED_VIDEO_MIMES else "video/mp4"
+        raw = await _download_tg_bytes(bot, anim, "GIF")
+        return (raw, media_mime if raw else None, "gif", "")
+
+    if message.video is not None or message.video_note is not None:
+        is_note = message.video_note is not None
+        vobj = message.video_note if is_note else message.video
+        kind = "video_note" if is_note else "video"
+        assert vobj is not None
+        if (vobj.file_size or 0) > _MAX_MEDIA_BYTES:
+            return (None, None, kind, "too_large")
+        mime = str(getattr(vobj, "mime_type", "") or "").lower().strip()
+        media_mime = mime if mime in _ALLOWED_VIDEO_MIMES else "video/mp4"
+        raw = await _download_tg_bytes(bot, vobj, kind)
+        return (raw, media_mime if raw else None, kind, "")
+
+    if message.voice is not None:
+        if (message.voice.file_size or 0) > _MAX_MEDIA_BYTES:
+            return (None, None, "voice", "too_large")
+        raw = await _download_tg_bytes(bot, message.voice, "Voice")
+        return (raw, "audio/ogg" if raw else None, "voice", "")
+
+    if message.audio is not None:
+        aud = message.audio
+        if (aud.file_size or 0) > _MAX_MEDIA_BYTES:
+            return (None, None, "audio", "too_large")
+        mime = str(getattr(aud, "mime_type", "") or "").lower().strip()
+        media_mime = mime if mime.startswith("audio/") else "audio/mpeg"
+        meta = " — ".join(p for p in (getattr(aud, "performer", "") or "", getattr(aud, "title", "") or "") if p)
+        raw = await _download_tg_bytes(bot, aud, "Audio")
+        return (raw, media_mime if raw else None, "audio", meta)
+
+    if message.sticker is not None:
+        st = message.sticker
+        emoji = st.emoji or "😊"
+        set_name = st.set_name or ""
+        extra = f"emoji: {emoji}" + (f", to'plam: {set_name}" if set_name else "")
+        if st.is_video and (st.file_size or 0) <= 4 * 1024 * 1024:
+            raw = await _download_tg_bytes(bot, st, "Video sticker")
+            if raw:
+                return (raw, "video/webm", "sticker", extra)
+        if not st.is_animated and not st.is_video:
+            raw = await _download_tg_bytes(bot, st, "Static sticker")
+            if raw:
+                return (raw, "image/webp", "sticker", extra)
+        thumb = getattr(st, "thumbnail", None) or getattr(st, "thumb", None)
+        if thumb is not None:
+            raw = await _download_tg_bytes(bot, thumb, "Sticker thumbnail")
+            if raw:
+                return (raw, "image/jpeg", "sticker", extra)
+        return (None, None, "sticker", extra)
+
+    if message.document is not None:
+        doc = message.document
+        fname = (doc.file_name or "fayl").strip()
+        mime = (doc.mime_type or "").lower()
+        fsize = doc.file_size or 0
+        is_pdf = mime == "application/pdf" or fname.lower().endswith(".pdf")
+        is_text_file = mime.startswith("text/") or fname.lower().endswith(_TEXT_DOC_EXTS)
+        if is_pdf and fsize <= 10 * 1024 * 1024:
+            raw = await _download_tg_bytes(bot, doc, "PDF")
+            return (raw, "application/pdf" if raw else None, "pdf", fname)
+        if is_text_file and fsize <= 2 * 1024 * 1024:
+            raw = await _download_tg_bytes(bot, doc, "Text doc")
+            decoded = raw.decode("utf-8", errors="ignore")[:4000] if raw else ""
+            extra = f"Fayl: {fname}\n{decoded}".strip() if decoded else fname
+            return (None, None, "document", extra)
+
+    return (None, None, "", "")
 
 
 _GROUP_ANONYMOUS_BOT_ID = 1087968824
@@ -331,6 +452,43 @@ async def main() -> None:
     pending_sticker_tag: dict[int, str] = {}
     last_reaction_by_chat: dict[int, str] = {}
     last_sticker_sent_by_chat: dict[int, bool] = {}
+    recent_bot_active_threads: dict[tuple[int, int], float] = {}
+    _ACTIVE_THREAD_TTL = 300.0
+
+    def _thread_key(message: Message) -> tuple[int, int]:
+        tid = getattr(message, "message_thread_id", None) or 0
+        if not tid and message.reply_to_message and getattr(message.reply_to_message, "is_automatic_forward", False):
+            tid = message.reply_to_message.message_id
+        elif not tid and getattr(message, "is_automatic_forward", False):
+            tid = message.message_id
+        return (message.chat.id, int(tid))
+
+    def _mark_bot_active(message: Message) -> None:
+        if _is_group_chat(message):
+            recent_bot_active_threads[_thread_key(message)] = time.monotonic()
+
+    def _is_thread_active(message: Message) -> bool:
+        if not _is_group_chat(message):
+            return False
+        ts = recent_bot_active_threads.get(_thread_key(message))
+        if ts is None:
+            return False
+        if time.monotonic() - ts > _ACTIVE_THREAD_TTL:
+            recent_bot_active_threads.pop(_thread_key(message), None)
+            return False
+        return True
+
+    async def _should_reply_group_msg(message: Message) -> bool:
+        if not _is_group_chat(message):
+            return True
+        is_managed = await asyncio.to_thread(engine.is_managed_channel, message.chat.id, False)
+        return _should_reply_in_group(
+            message,
+            bot_id,
+            bot_username,
+            is_managed_group=is_managed,
+            is_active_thread=_is_thread_active(message),
+        )
 
     async def _send_text_bubbles(message: Message, result: ReplyResult, is_group: bool) -> None:
         bubbles = result.bubbles or [result.text]
@@ -340,7 +498,7 @@ async def main() -> None:
             with suppress(Exception):
                 await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
             await asyncio.sleep(0.9)
-            await message.answer(bubbles[1])
+            await message.reply(bubbles[1]) if is_group else await message.answer(bubbles[1])
 
     async def _synthesize_voice(result: ReplyResult, provider: str) -> bytes | None:
         g_voice = engine.get_setting("gemini_voice", "") or cfg.gemini_tts_voice
@@ -383,6 +541,7 @@ async def main() -> None:
         result: ReplyResult,
         is_group: bool,
         eff_user_id: int | None = None,
+        allow_bg_memory: bool = True,
     ) -> None:
         chat_id = message.chat.id
         if result.reaction:
@@ -465,15 +624,22 @@ async def main() -> None:
             if sticker_item:
                 with suppress(Exception):
                     if sticker_item.get("media_type") == "animation":
-                        await message.answer_animation(sticker_item["file_id"])
+                        if is_group:
+                            await message.reply_animation(sticker_item["file_id"])
+                        else:
+                            await message.answer_animation(sticker_item["file_id"])
                     else:
-                        await message.answer_sticker(sticker_item["file_id"])
+                        if is_group:
+                            await message.reply_sticker(sticker_item["file_id"])
+                        else:
+                            await message.answer_sticker(sticker_item["file_id"])
                     sent_sticker_now = True
         last_sticker_sent_by_chat[chat_id] = sent_sticker_now
+        _mark_bot_active(message)
 
         # Run deep memory extraction strictly AFTER reply delivery so TTS never competes for CPU/API
         bg_uid = eff_user_id or (message.from_user.id if message.from_user else None)
-        if result.message_count > 0 and result.message_count % 6 == 0 and bg_uid:
+        if allow_bg_memory and result.message_count > 0 and result.message_count % 6 == 0 and bg_uid:
             asyncio.create_task(
                 asyncio.to_thread(engine.refresh_memory_background, bg_uid, message.chat.id)
             )
@@ -1272,26 +1438,30 @@ async def main() -> None:
         if not await asyncio.to_thread(engine.is_managed_channel, sender_chat.id, True):
             return
         post_text = (message.text or message.caption or "").strip()
-        photo_bytes: bytes | None = None
-        if message.photo:
-            try:
-                buf = io.BytesIO()
-                await bot.download(message.photo[-1], destination=buf)
-                photo_bytes = buf.getvalue()
-            except Exception as err:
-                logger.warning("Channel post photo download failed: %s", err)
-        if not post_text and not photo_bytes:
+        media_bytes, media_mime, media_kind, extra_ctx = await _extract_message_media(bot, message)
+        if extra_ctx and extra_ctx != "too_large":
+            post_text = f"{post_text}\n[{extra_ctx}]".strip() if post_text else f"[{extra_ctx}]"
+        if not post_text and not (media_bytes and media_mime):
             return
-        comment = await asyncio.to_thread(
-            engine.generate_channel_comment,
+        voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
+        result = await asyncio.to_thread(
+            engine.generate_channel_comment_rich,
             post_text,
             sender_chat.title or "",
-            photo_bytes,
-            "image/jpeg" if photo_bytes else None,
+            media_bytes,
+            media_mime,
+            media_kind,
+            voice_mode,
         )
-        if comment:
+        if result:
             with suppress(Exception):
-                await message.reply(comment)
+                await _send_jishuka_reply(
+                    message,
+                    result,
+                    is_group=True,
+                    eff_user_id=None,
+                    allow_bg_memory=False,
+                )
 
     @dp.message(F.new_chat_members)
     async def handle_new_members(message: Message) -> None:
@@ -1316,15 +1486,17 @@ async def main() -> None:
             draw_prompt = caption.partition(" ")[2].strip()
             await _run_draw_command(message, draw_prompt, message.photo[-1])
             return
-        if not _should_reply_in_group(message, bot_id, bot_username):
+        if not await _should_reply_group_msg(message):
             return
         stop_typing = asyncio.Event()
         typing_task = asyncio.create_task(
             _keep_chat_action(bot, message.chat.id, ChatAction.TYPING, stop_typing)
         )
         try:
-            buf = io.BytesIO()
-            await bot.download(message.photo[-1], destination=buf)
+            media_bytes, media_mime, media_kind, _ = await _extract_message_media(bot, message)
+            if not media_bytes or not media_mime:
+                await message.answer("Voy, rasmni yuklab olib bo'lmadi — qayta yuborib ko'r-chi 🖼️")
+                return
             eff_uid, tg_name = await asyncio.to_thread(_resolve_effective_user, message, engine)
             is_group = _is_group_chat(message)
             voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
@@ -1332,86 +1504,19 @@ async def main() -> None:
                 engine.reply_media_rich,
                 eff_uid,
                 tg_name,
-                buf.getvalue(),
-                "image/jpeg",
+                media_bytes,
+                media_mime,
                 caption,
                 message.chat.id,
                 is_group,
                 voice_mode,
+                media_kind,
             )
         finally:
             stop_typing.set()
             with suppress(Exception):
                 await typing_task
         await _send_jishuka_reply(message, result, is_group, eff_user_id=eff_uid)
-
-    @dp.message(F.document)
-    async def handle_document(message: Message) -> None:
-        if not await _check_access(message, engine) or not message.from_user or not message.document:
-            return
-        if not _should_reply_in_group(message, bot_id, bot_username):
-            return
-        doc = message.document
-        fname = (doc.file_name or "fayl").strip()
-        mime = (doc.mime_type or "").lower()
-        fsize = doc.file_size or 0
-        text_exts = (".py", ".js", ".ts", ".json", ".txt", ".md", ".csv", ".html", ".css", ".sql", ".xml")
-        is_pdf = mime == "application/pdf" or fname.lower().endswith(".pdf")
-        is_text_file = mime.startswith("text/") or fname.lower().endswith(text_exts)
-
-        if not is_pdf and not is_text_file:
-            await message.answer("Hozircha faqat PDF va matn/kod fayllarini (.py, .txt, .json, .md...) o'qiy olaman 📄")
-            return
-        max_bytes = 10 * 1024 * 1024 if is_pdf else 2 * 1024 * 1024
-        if fsize > max_bytes:
-            await message.answer("Fayl biroz katta ekan — kichikroq fayl yubor-chi 😅")
-            return
-
-        stop_typing = asyncio.Event()
-        typing_task = asyncio.create_task(
-            _keep_chat_action(bot, message.chat.id, ChatAction.TYPING, stop_typing)
-        )
-        tg_name = message.from_user.first_name or "Do'stim"
-        is_group = _is_group_chat(message)
-        voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
-        caption = (message.caption or "").strip()
-        try:
-            buf = io.BytesIO()
-            await bot.download(doc, destination=buf)
-            raw_bytes = buf.getvalue()
-            if is_pdf:
-                result = await asyncio.to_thread(
-                    engine.reply_media_rich,
-                    message.from_user.id,
-                    tg_name,
-                    raw_bytes,
-                    "application/pdf",
-                    caption or f"Fayl: {fname}",
-                    message.chat.id,
-                    is_group,
-                    voice_mode,
-                )
-            else:
-                decoded = raw_bytes.decode("utf-8", errors="ignore")[:12000]
-                combined = (
-                    f"[Fayl: {fname}]\n{caption}\n\nFayl mazmuni:\n{decoded}".strip()
-                    if caption
-                    else f"[Fayl: {fname}]\nFayl mazmunini o'qib fikringni ayt:\n{decoded}"
-                )
-                result = await asyncio.to_thread(
-                    engine.reply_rich,
-                    message.from_user.id,
-                    tg_name,
-                    combined,
-                    message.chat.id,
-                    is_group,
-                    voice_mode,
-                )
-        finally:
-            stop_typing.set()
-            with suppress(Exception):
-                await typing_task
-        await _send_jishuka_reply(message, result, is_group)
 
     @dp.message(F.video | F.video_note | F.animation)
     async def handle_video(message: Message) -> None:
@@ -1433,18 +1538,14 @@ async def main() -> None:
                 parse_mode="Markdown",
             )
             return
-        if not _should_reply_in_group(message, bot_id, bot_username):
+        if not await _should_reply_group_msg(message):
             return
         media_obj = message.video or message.video_note or message.animation
         if media_obj is None:
             return
-        if (media_obj.file_size or 0) > 20 * 1024 * 1024:
+        if (media_obj.file_size or 0) > _MAX_MEDIA_BYTES:
             await message.answer("Video juda katta ekan (Telegram 20 MB gacha videolarni yuklashga ruxsat beradi) 🎬")
             return
-
-        raw_mime = str(getattr(media_obj, "mime_type", "") or "").lower().strip()
-        allowed_mimes = {"video/mp4", "video/webm", "video/quicktime", "video/x-matroska", "image/gif"}
-        media_mime = raw_mime if raw_mime in allowed_mimes else "video/mp4"
 
         stop_typing = asyncio.Event()
         typing_task = asyncio.create_task(
@@ -1455,23 +1556,24 @@ async def main() -> None:
         voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
         caption = (message.caption or "").strip()
         try:
-            buf = io.BytesIO()
-            try:
-                await bot.download(media_obj, destination=buf)
-            except Exception as err:
-                logger.warning("Video/GIF download failed: %s", err)
+            media_bytes, media_mime, media_kind, extra_ctx = await _extract_message_media(bot, message)
+            if extra_ctx == "too_large":
+                await message.answer("Video juda katta ekan (Telegram 20 MB gacha videolarni yuklashga ruxsat beradi) 🎬")
+                return
+            if not media_bytes or not media_mime:
                 await message.answer("Voy, videoni Telegramdan yuklab olib bo'lmadi — qayta yuborib ko'r-chi 🎬")
                 return
             result = await asyncio.to_thread(
                 engine.reply_media_rich,
                 eff_uid,
                 tg_name,
-                buf.getvalue(),
+                media_bytes,
                 media_mime,
                 caption,
                 message.chat.id,
                 is_group,
                 voice_mode,
+                media_kind,
             )
         finally:
             stop_typing.set()
@@ -1479,32 +1581,49 @@ async def main() -> None:
                 await typing_task
         await _send_jishuka_reply(message, result, is_group, eff_user_id=eff_uid)
 
-    @dp.message(F.voice)
+    @dp.message(F.voice | F.audio)
     async def handle_voice(message: Message) -> None:
-        if not await _check_access(message, engine) or not message.from_user or not message.voice:
+        if not await _check_access(message, engine) or not message.from_user:
             return
-        if not _should_reply_in_group(message, bot_id, bot_username):
+        media_obj = message.voice or message.audio
+        if media_obj is None:
+            return
+        if not await _should_reply_group_msg(message):
+            return
+        if (media_obj.file_size or 0) > _MAX_MEDIA_BYTES:
+            await message.answer("Audio biroz katta ekan (20 MB gacha qabul qilaman) 🎧")
             return
         stop_typing = asyncio.Event()
         typing_task = asyncio.create_task(
             _keep_chat_action(bot, message.chat.id, ChatAction.TYPING, stop_typing)
         )
         try:
-            buf = io.BytesIO()
-            await bot.download(message.voice, destination=buf)
+            media_bytes, media_mime, media_kind, extra_ctx = await _extract_message_media(bot, message)
+            if extra_ctx == "too_large":
+                await message.answer("Audio biroz katta ekan (20 MB gacha qabul qilaman) 🎧")
+                return
+            if not media_bytes or not media_mime:
+                await message.answer("Voy, audioni yuklab olib bo'lmadi — qayta yuborib ko'r-chi 🎧")
+                return
             eff_uid, tg_name = await asyncio.to_thread(_resolve_effective_user, message, engine)
             is_group = _is_group_chat(message)
             voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
+            caption = (message.caption or "").strip()
+            if extra_ctx and not caption:
+                caption = extra_ctx
+            elif extra_ctx and caption:
+                caption = f"{caption} ({extra_ctx})"
             result = await asyncio.to_thread(
                 engine.reply_media_rich,
                 eff_uid,
                 tg_name,
-                buf.getvalue(),
-                "audio/ogg",
-                "",
+                media_bytes,
+                media_mime,
+                caption,
                 message.chat.id,
                 is_group,
                 voice_mode,
+                media_kind,
             )
         finally:
             stop_typing.set()
@@ -1532,32 +1651,121 @@ async def main() -> None:
                 parse_mode="Markdown",
             )
             return
-        is_group = _is_group_chat(message)
-        if is_group and not (
-            message.reply_to_message
-            and message.reply_to_message.from_user
-            and message.reply_to_message.from_user.id == bot_id
-        ):
+        if not await _should_reply_group_msg(message):
             return
-        emoji = message.sticker.emoji or "😊"
-        eff_uid, tg_name = await asyncio.to_thread(_resolve_effective_user, message, engine)
-        voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
-        result = await asyncio.to_thread(
-            engine.reply_rich,
-            eff_uid,
-            tg_name,
-            f"[Foydalanuvchi senga {emoji} stiker yubordi]",
-            message.chat.id,
-            is_group,
-            voice_mode,
+        stop_typing = asyncio.Event()
+        typing_task = asyncio.create_task(
+            _keep_chat_action(bot, message.chat.id, ChatAction.TYPING, stop_typing)
         )
+        is_group = _is_group_chat(message)
+        emoji = message.sticker.emoji or "😊"
+        try:
+            eff_uid, tg_name = await asyncio.to_thread(_resolve_effective_user, message, engine)
+            voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
+            media_bytes, media_mime, _, extra_ctx = await _extract_message_media(bot, message)
+            if media_bytes and media_mime:
+                result = await asyncio.to_thread(
+                    engine.reply_media_rich,
+                    eff_uid,
+                    tg_name,
+                    media_bytes,
+                    media_mime,
+                    extra_ctx,
+                    message.chat.id,
+                    is_group,
+                    voice_mode,
+                    "sticker",
+                )
+            else:
+                result = await asyncio.to_thread(
+                    engine.reply_rich,
+                    eff_uid,
+                    tg_name,
+                    f"[Foydalanuvchi senga {emoji} stiker yubordi ({extra_ctx})]",
+                    message.chat.id,
+                    is_group,
+                    voice_mode,
+                )
+        finally:
+            stop_typing.set()
+            with suppress(Exception):
+                await typing_task
+        await _send_jishuka_reply(message, result, is_group, eff_user_id=eff_uid)
+
+    @dp.message(F.document & ~F.animation & ~F.video & ~F.video_note & ~F.sticker & ~F.audio & ~F.voice)
+    async def handle_document(message: Message) -> None:
+        if not await _check_access(message, engine) or not message.from_user or not message.document:
+            return
+        if not await _should_reply_group_msg(message):
+            return
+        doc = message.document
+        fname = (doc.file_name or "fayl").strip()
+        mime = (doc.mime_type or "").lower()
+        fsize = doc.file_size or 0
+        is_pdf = mime == "application/pdf" or fname.lower().endswith(".pdf")
+        is_text_file = mime.startswith("text/") or fname.lower().endswith(_TEXT_DOC_EXTS)
+
+        if not is_pdf and not is_text_file:
+            await message.answer("Hozircha faqat PDF va matn/kod fayllarini (.py, .txt, .json, .md...) o'qiy olaman 📄")
+            return
+        max_bytes = 10 * 1024 * 1024 if is_pdf else 2 * 1024 * 1024
+        if fsize > max_bytes:
+            await message.answer("Fayl biroz katta ekan — kichikroq fayl yubor-chi 😅")
+            return
+
+        stop_typing = asyncio.Event()
+        typing_task = asyncio.create_task(
+            _keep_chat_action(bot, message.chat.id, ChatAction.TYPING, stop_typing)
+        )
+        eff_uid, tg_name = await asyncio.to_thread(_resolve_effective_user, message, engine)
+        is_group = _is_group_chat(message)
+        voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
+        caption = (message.caption or "").strip()
+        try:
+            raw_bytes = await _download_tg_bytes(bot, doc, "Document")
+            if not raw_bytes:
+                await message.answer("Voy, faylni yuklab olib bo'lmadi — qayta yuborib ko'r-chi 📄")
+                return
+            if is_pdf:
+                result = await asyncio.to_thread(
+                    engine.reply_media_rich,
+                    eff_uid,
+                    tg_name,
+                    raw_bytes,
+                    "application/pdf",
+                    caption or f"Fayl: {fname}",
+                    message.chat.id,
+                    is_group,
+                    voice_mode,
+                    "pdf",
+                )
+            else:
+                decoded = raw_bytes.decode("utf-8", errors="ignore")[:12000]
+                combined = (
+                    f"[Fayl: {fname}]\n{caption}\n\nFayl mazmuni:\n{decoded}".strip()
+                    if caption
+                    else f"[Fayl: {fname}]\nFayl mazmunini o'qib fikringni ayt:\n{decoded}"
+                )
+                result = await asyncio.to_thread(
+                    engine.reply_rich,
+                    eff_uid,
+                    tg_name,
+                    combined,
+                    message.chat.id,
+                    is_group,
+                    voice_mode,
+                )
+        finally:
+            stop_typing.set()
+            with suppress(Exception):
+                await typing_task
         await _send_jishuka_reply(message, result, is_group, eff_user_id=eff_uid)
 
     @dp.message(F.text)
     async def handle_text(message: Message) -> None:
         if not await _check_access(message, engine) or not message.from_user or not message.text:
             return
-        if not _should_reply_in_group(message, bot_id, bot_username):
+        if not await _should_reply_group_msg(message):
             return
 
         txt = message.text.strip()

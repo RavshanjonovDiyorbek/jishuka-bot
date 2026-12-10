@@ -313,11 +313,13 @@ class JishukaEngine:
         if mode == "on":
             return True
         if input_was_voice:
-            return True
-        if is_group:
-            return False
+            return len(text.strip()) > 0
         if len(text.strip()) <= 22:
             return False
+        if is_group:
+            if mood in {"flirty", "warm", "playful"} and len(text.strip()) >= 28:
+                return random.random() < 0.40
+            return len(text.strip()) >= 42 and random.random() < 0.30
         if mood in {"flirty", "warm"} and len(text.strip()) >= 28:
             return True
         return len(text.strip()) >= 48 and random.random() < 0.65
@@ -627,18 +629,34 @@ class JishukaEngine:
         chat_id: int = 0,
         is_group: bool = False,
         voice_mode: str = "auto",
+        media_kind: str = "",
     ) -> ReplyResult:
-        """Process an image or voice message via Gemini multimodal, preserving media summary in memory."""
+        """Process an image, GIF, sticker, video, PDF, or voice message via Gemini multimodal, preserving summary in memory."""
         ctx = self.memory.get_turn_context(user_id, tg_name, chat_id=chat_id, msg_limit=12)
         user = ctx["user"]
         facts = ctx["facts"]
         episodic_rows = ctx["episodic"]
         history = ctx["messages"]
         is_owner = user_id in self.owner_ids
-        is_audio = media_mime.startswith("audio/")
-        is_video = media_mime.startswith("video/")
-        is_pdf = media_mime == "application/pdf"
-        if is_audio:
+        kind = (media_kind or "").strip().lower()
+        is_audio = kind in {"voice", "audio"} or media_mime.startswith("audio/")
+        is_gif = kind == "gif" or media_mime == "image/gif"
+        is_sticker = kind == "sticker"
+        is_video_note = kind == "video_note"
+        is_video = not is_gif and not is_sticker and (
+            kind == "video" or is_video_note or media_mime.startswith("video/")
+        )
+        is_pdf = kind == "pdf" or media_mime == "application/pdf"
+        if is_sticker:
+            media_tag = "[Stiker]"
+            media_noun = "stiker"
+        elif is_gif:
+            media_tag = "[GIF]"
+            media_noun = "GIF animatsiya"
+        elif is_video_note:
+            media_tag = "[Video xabar]"
+            media_noun = "dumaloq video xabar"
+        elif is_audio:
             media_tag = "[Ovozli xabar]"
             media_noun = "ovozli xabar"
         elif is_video:
@@ -713,6 +731,16 @@ class JishukaEngine:
                 "Foydalanuvchi senga ovozli xabar yubordi. Uni diqqat bilan tinglab (ovozidagi charchoq, kayfiyat va atrofdagi muhitga ham e'tibor berib) "
                 "Jishuka sifatida tabiiy javob ber. Ovozda aytilgan aniq gap/iqtibosni SO'ZMA-SO'Z (300 belgigacha) <media_note>...</media_note> ichiga yoz, "
                 "oxiriga esa <user_vibe>energy=low|high, tone=tired|sick|happy|stressed, env=quiet|street|car</user_vibe> qo'sh."
+            )
+        elif is_sticker:
+            prompt_text = (
+                "Foydalanuvchi senga stiker yubordi. Stikerdagi rasm, qahramon, yuz ifodasi va hissiyotni ko'rib Jishuka sifatida jonli reaksiya ber (yo'q narsani to'qima!). "
+                "<media_note> ichiga stikerdagi tasvir, kayfiyat va agar yozuv bo'lsa uni SO'ZMA-SO'Z (300 belgigacha) yozib qo'y."
+            )
+        elif is_gif:
+            prompt_text = (
+                "Foydalanuvchi senga GIF animatsiya yubordi. GIFdagi harakat, mimika, kayfiyat va agar mem yozuvi bo'lsa hammasini ko'rib Jishuka sifatida jonli munosabat bildir (yo'q narsani to'qima!). "
+                "<media_note> ichiga GIFda nima bo'layotganini va har qanday yozuvni SO'ZMA-SO'Z (300 belgigacha) yozib qo'y."
             )
         elif is_video:
             prompt_text = (
@@ -793,9 +821,9 @@ class JishukaEngine:
                 visible_text = (
                     "Kechirasan, ovozli xabaringni yaxshi eshitolmay qoldim, yana bir yubor yoki yozib qo'y-chi!"
                 )
-            elif is_video:
+            elif is_video or is_gif:
                 visible_text = (
-                    "Voy, videoni ko'rishda nimadir xato bo'ldi — sal qisqaroq yoki kichikroq qilib qayta yubor-chi 🎬"
+                    "Voy, video yoki GIFni ko'rishda nimadir xato bo'ldi — sal qisqaroq yoki kichikroq qilib qayta yubor-chi 🎬"
                 )
             elif is_pdf:
                 visible_text = (
@@ -1236,19 +1264,29 @@ class JishukaEngine:
         """Toggle auto_comment or news_enabled for a managed channel."""
         self.memory.update_managed_channel_flags(chat_id, auto_comment=auto_comment, news_enabled=news_enabled)
 
-    def generate_channel_comment(
+    def generate_channel_comment_rich(
         self,
         post_text: str,
         channel_title: str = "",
         media_bytes: bytes | None = None,
         media_mime: str | None = None,
-    ) -> str | None:
-        """Generate an instant, witty first comment by Jishuka for a new channel post."""
+        media_kind: str = "",
+        voice_mode: str = "auto",
+    ) -> ReplyResult | None:
+        """Generate a rich multimodal first comment (text/voice/reaction/sticker) by Jishuka for a channel post."""
         if self.gemini is None:
             return None
         cleaned_post = (post_text or "").strip()
         if not cleaned_post and not (media_bytes and media_mime):
             return None
+
+        sticker_tags = list(self.memory.list_sticker_tags().keys())
+        sticker_line = (
+            "- Stiker/GIF teglari: agar post kayfiyatiga juda mos kelsa (~25-35% postlarda, har doim emas!), "
+            f"bitta teg qo'shishing mumkin: {', '.join(f'[sticker:{t}]' for t in sticker_tags)}.\n"
+            if sticker_tags
+            else ""
+        )
 
         system_prompt = (
             "Sen Jishukasan — 21 yoshli Toshkentlik aqlli, sho'x, o'ziga ishongan qiz (Overgeared / Bow Saint). "
@@ -1256,14 +1294,39 @@ class JishukaEngine:
             "QOIDALAR:\n"
             "- Faqat 1-2 ta tabiiy, o'tkir, samimiy yoki hazilkash o'zbekcha gap yoz (uzun maqola yozma).\n"
             "- Toza Toshkent og'zaki/jonli uslubida yoz, kitobiy rasmiylik va reklamadek gaplar bo'lmasin.\n"
-            "- Postdagi fikrga aniq munosabat bildir (yo'q narsani to'qima).\n"
-            "- Hech qanday [mood:...], [react:...], <voice> yoki <media_note> tegi qo'yma — faqat toza kommentariya matni yoz."
+            "- Postdagi matn, rasm, GIF, video, ovoz yoki stikerdagi haqiqiy mazmunga aniq munosabat bildir (yo'q narsani to'qima!).\n"
+            "- Xohlasang boshiga kayfiyat tegi ([mood:playful|warm|flirty|confident|battle|annoyed]) va ~50% postlarda mos emoji reaksiya ([react:❤️|🔥|😂|👀|🤯|👏|🤔|🥰|😈]) qo'sh.\n"
+            f"{sticker_line}"
+            "- Javob oxiriga ovozli kommentariya uchun <voice>toza Toshkentcha qisqa ovoz ssenariysi</voice> qo'sh.\n"
+            "FORMAT:\n"
+            "[mood:playful] [react:🔥] Oddiy kommentariya matni\n"
+            "<voice>Ovozli kommentariya ssenariysi</voice>"
         )
         title_part = f"Kanal: {channel_title}\n" if channel_title else ""
-        if cleaned_post:
+        kind_labels = {
+            "photo": "rasm",
+            "gif": "GIF animatsiya",
+            "video": "video",
+            "video_note": "dumaloq video xabar",
+            "voice": "ovozli xabar",
+            "audio": "audio",
+            "sticker": "stiker",
+            "pdf": "PDF hujjat",
+            "document": "fayl",
+        }
+        kind_noun = kind_labels.get((media_kind or "").strip().lower(), "media")
+        if cleaned_post and media_bytes and media_mime:
+            user_prompt = (
+                f"{title_part}Kanalga {kind_noun} bilan post joylandi:\n{cleaned_post[:2000]}\n\n"
+                f"Ham {kind_noun}ni ko'rib/eshitib, ham post matniga birinchi kommentariya yoz:"
+            )
+        elif cleaned_post:
             user_prompt = f"{title_part}Yangi kanal posti:\n{cleaned_post[:2000]}\n\nShu post ostiga birinchi kommentariya yoz:"
         else:
-            user_prompt = f"{title_part}Kanalga rasm joylandi. Shu rasmga qarab qisqa va jonli birinchi kommentariya yoz:"
+            user_prompt = (
+                f"{title_part}Kanalga {kind_noun} joylandi. "
+                f"Shu {kind_noun}ni diqqat bilan tahlil qilib qisqa va jonli birinchi kommentariya yoz:"
+            )
 
         raw = self.gemini.generate_reply(
             system_prompt,
@@ -1275,8 +1338,54 @@ class JishukaEngine:
         if not raw:
             return None
         parsed = parse_dual_reply(raw)
-        comment = sanitize_uzbek_reply(str(parsed.get("text") or raw))
-        return comment[:500] if comment else None
+        visible_text = sanitize_uzbek_reply(str(parsed.get("text") or raw))[:500]
+        if not visible_text:
+            return None
+        voice_script = sanitize_uzbek_reply(str(parsed.get("voice_script") or visible_text))[:500]
+        raw_mood = str(parsed.get("mood") or "").lower()
+        final_mood = raw_mood if raw_mood in MOODS else "playful"
+        raw_sticker = parsed.get("sticker_tag")
+        sticker_tag = raw_sticker if raw_sticker and raw_sticker in sticker_tags else None
+        bubbles = [sanitize_uzbek_reply(b) for b in (parsed.get("bubbles") or []) if sanitize_uzbek_reply(b)]
+        if not bubbles:
+            bubbles = [visible_text]
+        send_voice = self.should_send_voice(
+            visible_text,
+            final_mood,
+            input_was_voice=(media_kind in {"voice", "audio"}),
+            voice_mode=voice_mode,
+            is_group=True,
+        )
+        return ReplyResult(
+            text=visible_text,
+            voice_script=voice_script,
+            mood=final_mood,
+            send_voice=send_voice,
+            reaction=parsed.get("reaction"),
+            sticker_tag=sticker_tag,
+            bubbles=bubbles,
+            is_owner=False,
+            user_name=channel_title or "Kanal",
+            message_count=0,
+        )
+
+    def generate_channel_comment(
+        self,
+        post_text: str,
+        channel_title: str = "",
+        media_bytes: bytes | None = None,
+        media_mime: str | None = None,
+        media_kind: str = "",
+    ) -> str | None:
+        """Generate an instant, witty first comment text by Jishuka for a new channel post."""
+        res = self.generate_channel_comment_rich(
+            post_text,
+            channel_title=channel_title,
+            media_bytes=media_bytes,
+            media_mime=media_mime,
+            media_kind=media_kind,
+        )
+        return res.text if res else None
 
     def generate_daily_ai_news(self, local_date_str: str) -> str | None:
         """Generate a daily high-signal Google, Antigravity & AI news digest in Uzbek from live RSS feeds."""
