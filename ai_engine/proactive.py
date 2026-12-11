@@ -54,8 +54,9 @@ class ProactiveEngine:
         self._lock = asyncio.Lock()
         try:
             self._tz = ZoneInfo(cfg.timezone)
-        except Exception:
-            self._tz = timezone.utc
+        except Exception as err:
+            logger.warning("ZoneInfo(%s) failed (%s); falling back to fixed offset", cfg.timezone, err)
+            self._tz = timezone(timedelta(hours=5)) if cfg.timezone == "Asia/Tashkent" else timezone.utc
 
     def _is_enabled(self) -> bool:
         default_val = "on" if self.cfg.proactive_enabled else "off"
@@ -165,7 +166,7 @@ class ProactiveEngine:
     async def _check_daily_news_unlocked(self, local_dt: datetime) -> int:
         if local_dt.hour == 23 and local_dt.minute >= 59:
             target_date = local_dt.strftime("%Y-%m-%d")
-        elif local_dt.hour == 0 and local_dt.minute <= 5:
+        elif local_dt.hour == 0 and local_dt.minute <= 30:
             target_date = (local_dt - timedelta(days=1)).strftime("%Y-%m-%d")
         else:
             return 0
@@ -179,15 +180,19 @@ class ProactiveEngine:
             if int(c.get("news_enabled", 1)) == 1
         ]
         if not channels:
+            logger.info("Daily AI news (%s) skipped: no enabled managed channels", target_date)
             return 0
 
+        logger.info("Generating scheduled daily AI news for %s (%d channel(s))", target_date, len(channels))
         digest = await asyncio.to_thread(self.engine.generate_daily_ai_news, target_date)
         if not digest:
+            logger.warning("Daily AI news (%s) generation returned empty digest", target_date)
             return 0
 
         sent = await self._send_news_to_channels(channels, digest)
         if sent > 0:
             await asyncio.to_thread(self.engine.set_setting, "last_ai_news_date", target_date)
+            logger.info("Scheduled daily AI news (%s) sent to %d/%d channel(s)", target_date, sent, len(channels))
         return sent
 
     async def publish_ai_news_now(self) -> tuple[int, int, str | None]:
@@ -205,8 +210,6 @@ class ProactiveEngine:
             if not digest:
                 return 0, len(channels), None
             sent = await self._send_news_to_channels(channels, digest)
-            if sent > 0:
-                await asyncio.to_thread(self.engine.set_setting, "last_ai_news_date", local_date)
             return sent, len(channels), digest
 
     async def check_reminders_once(self) -> int:

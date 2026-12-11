@@ -3,6 +3,7 @@ name: Keep Jishuka Alive
 on:
   schedule:
     - cron: '*/9 * * * *'
+    - cron: '55 18 * * *'
   workflow_dispatch:
 
 jobs:

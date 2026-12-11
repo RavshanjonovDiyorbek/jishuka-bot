@@ -212,6 +212,22 @@ class ChannelsAndNewsTests(unittest.TestCase):
             self.assertEqual(sent_0002, 0)
             self.assertEqual(mock_bot.send_message.call_count, 1)
 
+            # Manual /ainews on 2026-12-10 must NOT block the scheduled 23:59 post for 2026-12-10
+            sent_manual, total_manual, _ = await proactive.publish_ai_news_now()
+            self.assertEqual((sent_manual, total_manual), (1, 1))
+            self.assertEqual(self.engine.get_setting("last_ai_news_date"), "2026-12-09")
+
+            # Late wake-up at 00:15 on 2026-12-11 (inside 00:30 grace window) -> publishes 2026-12-10 once
+            dt_0015 = datetime(2026, 12, 11, 0, 15, tzinfo=tz)
+            sent_0015 = await proactive._check_daily_news_unlocked(dt_0015)
+            self.assertEqual(sent_0015, 1)
+            self.assertEqual(self.engine.get_setting("last_ai_news_date"), "2026-12-10")
+
+            # Calling again at 00:20 -> no duplicate
+            dt_0020 = datetime(2026, 12, 11, 0, 20, tzinfo=tz)
+            sent_0020 = await proactive._check_daily_news_unlocked(dt_0020)
+            self.assertEqual(sent_0020, 0)
+
         asyncio.run(_run())
 
 
