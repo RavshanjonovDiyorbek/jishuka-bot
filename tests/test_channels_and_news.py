@@ -228,7 +228,20 @@ class ChannelsAndNewsTests(unittest.TestCase):
             sent_0020 = await proactive._check_daily_news_unlocked(dt_0020)
             self.assertEqual(sent_0020, 0)
 
-        asyncio.run(_run())
+            # Late wake-up at 01:30 on 2026-12-12 (inside < 02:00 catch-up window) -> publishes 2026-12-11 once
+            dt_0130 = datetime(2026, 12, 12, 1, 30, tzinfo=tz)
+            sent_0130 = await proactive._check_daily_news_unlocked(dt_0130)
+            self.assertEqual(sent_0130, 1)
+            self.assertEqual(self.engine.get_setting("last_ai_news_date"), "2026-12-11")
+
+            # Outside catch-up window at 02:05 on 2026-12-13 -> should NOT publish
+            dt_0205 = datetime(2026, 12, 13, 2, 5, tzinfo=tz)
+            sent_0205 = await proactive._check_daily_news_unlocked(dt_0205)
+            self.assertEqual(sent_0205, 0)
+            self.assertEqual(self.engine.get_setting("last_ai_news_date"), "2026-12-11")
+
+        with patch("ai_engine.engine.fetch_daily_ai_news_headlines", return_value=[]):
+            asyncio.run(_run())
 
 
 if __name__ == "__main__":

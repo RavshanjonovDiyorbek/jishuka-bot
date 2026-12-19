@@ -551,6 +551,50 @@ class JishukaEngineTests(unittest.TestCase):
         finally:
             client.close()
 
+    def test_gemini_timeout_cools_down_model_and_falls_back(self) -> None:
+        import httpx
+
+        client = GeminiClient(["key1", "key2"], "gemini-3.5-flash")
+
+        class FakeResp:
+            def __init__(self, status_code: int, body: dict | None = None) -> None:
+                self.status_code = status_code
+                self._body = body or {}
+                self.text = "ok"
+
+            def json(self) -> dict:
+                return self._body
+
+        calls: list[tuple[str, str]] = []
+
+        class TimeoutFakeClient:
+            def post(self, url: str, json: dict) -> FakeResp:
+                model = url.split("/models/")[1].split(":")[0]
+                key = url.split("key=")[-1]
+                calls.append((model, key))
+                if model == "gemini-3.5-flash":
+                    raise httpx.ReadTimeout("timed out")
+                return FakeResp(200, {"candidates": [{"content": {"parts": [{"text": "OK"}]}}]})
+
+            def close(self) -> None:
+                pass
+
+        try:
+            client._client.close()
+            client._client = TimeoutFakeClient()  # type: ignore[assignment]
+            data, status = client._post_generate_with_models(
+                ["gemini-3.5-flash", "gemini-3.5-flash-lite"],
+                {"contents": [{"role": "user", "parts": [{"text": "ping"}]}]},
+            )
+            self.assertEqual(status, 200)
+            self.assertIsNotNone(data)
+            # Only ONE attempt on timing-out gemini-3.5-flash (must not waste retries on key2)
+            self.assertEqual(sum(1 for m, _ in calls if m == "gemini-3.5-flash"), 1)
+            self.assertIn("gemini-3.5-flash-lite", [m for m, _ in calls])
+            self.assertIn("gemini-3.5-flash", client._bad_models_until)
+        finally:
+            client.close()
+
     def test_web_tools_ssrf_and_search_detection(self) -> None:
         self.assertFalse(is_safe_url("http://127.0.0.1:8080/secret"))
         self.assertFalse(is_safe_url("http://localhost:10000/ping"))

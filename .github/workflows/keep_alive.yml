@@ -2,8 +2,7 @@ name: Keep Jishuka Alive
 
 on:
   schedule:
-    - cron: '*/9 * * * *'
-    - cron: '55 18 * * *'
+    - cron: '*/10 * * * *'
   workflow_dispatch:
 
 jobs:
@@ -11,4 +10,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Ping Render keep-alive endpoint
-        run: curl -fsS --max-time 30 https://jishuka-bot.onrender.com/ping
+        run: curl -fsS --connect-timeout 15 --max-time 90 --retry 3 --retry-delay 5 --retry-all-errors https://jishuka-bot.onrender.com/ping

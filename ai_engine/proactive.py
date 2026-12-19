@@ -166,7 +166,7 @@ class ProactiveEngine:
     async def _check_daily_news_unlocked(self, local_dt: datetime) -> int:
         if local_dt.hour == 23 and local_dt.minute >= 59:
             target_date = local_dt.strftime("%Y-%m-%d")
-        elif local_dt.hour == 0 and local_dt.minute <= 30:
+        elif local_dt.hour < 2:
             target_date = (local_dt - timedelta(days=1)).strftime("%Y-%m-%d")
         else:
             return 0
@@ -305,6 +305,10 @@ class ProactiveEngine:
         tick_seconds = 30
         proactive_every_ticks = max(1, interval_seconds // tick_seconds)
         ticks = 0
+        try:
+            await self.check_reminders_once()
+        except Exception as err:
+            logger.warning("Startup reminder/news check error: %s", err)
         while True:
             await asyncio.sleep(tick_seconds)
             ticks += 1

@@ -1,0 +1,56 @@
+name: Daily 23:59 AI News Trigger
+
+on:
+  schedule:
+    - cron: '45 18 * * *'
+    - cron: '58 18 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: daily-ai-news-trigger
+  cancel-in-progress: false
+
+jobs:
+  trigger-news:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Wake Render and trigger at 23:59 Asia/Tashkent
+        shell: python
+        run: |
+          import subprocess
+          import time
+          from datetime import datetime, timedelta, timezone
+
+          URL = "https://jishuka-bot.onrender.com/ping"
+
+          def ping():
+              subprocess.run(
+                  [
+                      "curl", "-fsS",
+                      "--connect-timeout", "15",
+                      "--max-time", "90",
+                      "--retry", "3",
+                      "--retry-delay", "5",
+                      "--retry-all-errors",
+                      URL,
+                  ],
+                  check=True,
+              )
+
+          ping()
+
+          now = datetime.now(timezone.utc)
+          target = now.replace(hour=18, minute=59, second=5, microsecond=0)
+          # If started between 18:40 and 18:59:05 UTC (23:40-23:59:05 Tashkent),
+          # keep Render warm and fire an exact ping at 23:59:05 Tashkent.
+          if now.hour == 18 and 40 <= now.minute <= 59 and now < target:
+              while True:
+                  now = datetime.now(timezone.utc)
+                  remaining = (target - now).total_seconds()
+                  if remaining <= 0:
+                      break
+                  time.sleep(min(remaining, 240))
+                  if datetime.now(timezone.utc) < target:
+                      ping()
+              ping()

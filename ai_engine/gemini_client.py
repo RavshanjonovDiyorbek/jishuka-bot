@@ -17,8 +17,8 @@ logger = logging.getLogger("jishuka-gemini")
 _GEMINI_FALLBACK_MODELS = (
     "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
-    "gemini-flash-latest",
     "gemini-2.5-flash",
+    "gemini-flash-latest",
 )
 
 _GEMINI_IMAGE_MODELS = (
@@ -301,7 +301,7 @@ class GeminiClient:
         self._key_cursor: int = 0
         self._client = httpx.Client(
             http2=True,
-            timeout=httpx.Timeout(connect=3.5, read=18.0, write=8.0, pool=3.5),
+            timeout=httpx.Timeout(connect=3.5, read=15.0, write=8.0, pool=3.5),
             limits=httpx.Limits(keepalive_expiry=20.0),
         )
 
@@ -379,6 +379,15 @@ class GeminiClient:
                     if resp.status_code in (500, 502, 504):
                         continue
                     return None, resp.status_code
+                except httpx.TimeoutException as err:
+                    logger.warning(
+                        "Gemini timeout (%s, key#%d): %s — cooling down model & falling back",
+                        candidate_model,
+                        key_idx,
+                        err,
+                    )
+                    self._bad_models_until[candidate_model] = time.monotonic() + 180.0
+                    break
                 except (httpx.HTTPError, ValueError) as err:
                     logger.warning("Gemini request failed (%s, key#%d): %s", candidate_model, key_idx, err)
                     continue
@@ -622,7 +631,7 @@ class GeminiClient:
             },
         }
         all_candidates = [self.model] + [m for m in _GEMINI_FALLBACK_MODELS if m != self.model]
-        news_timeout = httpx.Timeout(connect=5.0, read=45.0, write=15.0, pool=5.0)
+        news_timeout = httpx.Timeout(connect=5.0, read=25.0, write=15.0, pool=5.0)
         data: dict[str, Any] | None = None
         status: int | None = None
         if use_search_tool:
