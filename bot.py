@@ -1811,7 +1811,7 @@ async def main() -> None:
 
             runner = web.AppRunner(app)
             await runner.setup()
-            site = web.TCPSite(runner, "0.0.0.0", listen_port)
+            site = web.TCPSite(runner, cfg.host, listen_port)
             await site.start()
 
             full_webhook = f"{cfg.webhook_url}/webhook"
@@ -1821,15 +1821,15 @@ async def main() -> None:
                 allowed_updates=dp.resolve_used_update_types(),
                 drop_pending_updates=False,
             )
-            logger.info("Jishuka Webhook mode active at %s (port %s)", full_webhook, listen_port)
+            logger.info("Jishuka Webhook mode active at %s (%s:%s)", full_webhook, cfg.host, listen_port)
             await asyncio.Event().wait()
         else:
             if cfg.port is not None:
                 runner = web.AppRunner(app)
                 await runner.setup()
-                site = web.TCPSite(runner, "0.0.0.0", cfg.port)
+                site = web.TCPSite(runner, cfg.host, cfg.port)
                 await site.start()
-                logger.info("Healthcheck HTTP server running on 0.0.0.0:%s", cfg.port)
+                logger.info("Healthcheck HTTP server running on %s:%s", cfg.host, cfg.port)
 
             with suppress(Exception):
                 await bot.delete_webhook(drop_pending_updates=False)

@@ -63,6 +63,7 @@ class Config:
     voice_mode: str
     proactive_enabled: bool
     port: int | None
+    host: str = "0.0.0.0"
 
 
 def load_config() -> Config:
@@ -98,4 +99,5 @@ def load_config() -> Config:
         voice_mode=os.getenv("VOICE_MODE", "auto").strip().lower() or "auto",
         proactive_enabled=_parse_bool(os.getenv("PROACTIVE_ENABLED", "true"), default=True),
         port=_parse_port(os.getenv("PORT", "")),
+        host=(os.getenv("IP") or os.getenv("HOST") or "0.0.0.0").strip() or "0.0.0.0",
     )

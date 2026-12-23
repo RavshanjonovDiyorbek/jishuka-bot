@@ -9,5 +9,5 @@ jobs:
   ping:
     runs-on: ubuntu-latest
     steps:
-      - name: Ping Render keep-alive endpoint
-        run: curl -fsS --connect-timeout 15 --max-time 90 --retry 3 --retry-delay 5 --retry-all-errors https://jishuka-bot.onrender.com/ping
+      - name: Ping Alwaysdata keep-alive endpoint
+        run: curl -fsS --connect-timeout 15 --max-time 90 --retry 3 --retry-delay 5 --retry-all-errors https://zenogamer.alwaysdata.net/ping
