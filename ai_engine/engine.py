@@ -128,7 +128,7 @@ class JishukaEngine:
         self,
         db_path: str = "data/jishuka.db",
         gemini_api_key: str = "",
-        gemini_model: str = "gemini-2.5-flash",
+        gemini_model: str = "gemini-3.5-flash-lite",
         database_url: str = "",
         owner_ids: set[int] | None = None,
         timezone: str = "Asia/Tashkent",
