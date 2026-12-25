@@ -14,6 +14,8 @@ _MORPH_FIXES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\buzing\b", re.IGNORECASE), "o'zing"),
     (re.compile(r"\buzim\b", re.IGNORECASE), "o'zim"),
     (re.compile(r"\bsho['’‘ʻ`]?xvorstan", re.IGNORECASE), "sho'x"),
+    (re.compile(r"\bishonmas\s+ang\b", re.IGNORECASE), "ishonmasang"),
+    (re.compile(r"\bketasan\s+mi\b", re.IGNORECASE), "ketasanmi"),
     (re.compile(r"([A-Za-z])\s+'([A-Za-z])"), r"\1'\2"),
 )
 

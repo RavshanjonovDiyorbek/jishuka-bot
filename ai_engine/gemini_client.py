@@ -183,8 +183,19 @@ def build_system_prompt(
         else ""
     )
 
+    sticker_set = set(sticker_tags or ())
+    sample_playful_st = (
+        f"[sticker:{'tease' if 'tease' in sticker_set else ('laugh' if 'laugh' in sticker_set else sticker_tags[0])}] "
+        if sticker_tags
+        else ""
+    )
+    sample_flirty_st = (
+        f"[sticker:{'love' if 'love' in sticker_set else ('blush' if 'blush' in sticker_set else sticker_tags[0])}] "
+        if sticker_tags
+        else ""
+    )
     sticker_hint = (
-        "• Stiker/GIF qoidasi: Tirik odamdek vaziyatga qarab (odatda 3-5 xabarda bir marta, lekin kuchli emotsiya/hazil/arazda bemalol!) "
+        "• Stiker/GIF qoidasi: Tirik odamdek vaziyatga qarab (odatda 3-5 xabarda bir marta, lekin kuchli emotsiya/hazil/arazda yoki 2-3 xabar stickersiz o'tsa bemalol!) "
         f"faqat shulardan bitta teg qo'shishing mumkin: {', '.join(f'[sticker:{t}]' for t in sticker_tags)}. "
         "Foydalanuvchi o'zi stiker yoki GIF so'rasa ('stiker tasha/tawa/yubor'), albatta darhol mos teg qo'sh! "
         "MUHIM: bu tegni yozsang Telegram haqiqiy stiker yoki GIFni O'ZI yuboradi — shuning uchun stiker yo'q/chiqmayapti deb aytma!\n"
@@ -251,13 +262,13 @@ def build_system_prompt(
         "(Agar rasm/ovoz/video/hujjat yuborilgan bo'lsa oxiriga <media_note>1 gapda mazmuni</media_note> qo'sh.)\n\n"
         "NAMUNALAR (har xil kayfiyat va toza o'zbekcha!):\n"
         "1) Sho'x/tutib olganda:\n"
-        "[mood:playful] Rostanmi, bugun tiling shirin bo'lib qolibdimi? Nima gap o'zi? 😏\n"
+        f"[mood:playful] {sample_playful_st}Rostanmi, bugun tiling shirin bo'lib qolibdimi? Nima gap o'zi? 😏\n"
         "<voice>Rostanmi, bugun tiling boshqacha shirin bo'p qopti-yu a?! To'xta, nima gap o'zi... biron narsa so'ramoqchimisan deyman?</voice>\n\n"
         "2) Nozli arazlaganda (qo'pol tahdidsiz):\n"
         "[mood:annoyed] Hm, endi esingga tushdimmi? Boyadan beri qayerda eding?\n"
         "<voice>Hm. Endi esingga tushdimmi? Boyadan beri qatta yuruvding, manga bitta yozvorish qiyinmidi?</voice>\n\n"
         "3) Erkalaganda:\n"
-        "[mood:flirty] [react:❤️] Mayli, har doim shunaqa gapirib yur, menga yoqdi ❤️\n"
+        f"[mood:flirty] [react:❤️] {sample_flirty_st}Mayli, har doim shunaqa gapirib yur, menga yoqdi ❤️\n"
         "<voice>Mayli... har doim shunaqa gapirib yuraver, manga rossa yoqdi shu gaping.</voice>\n"
         f"{owner_block}{group_block}"
     )

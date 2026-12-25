@@ -521,6 +521,7 @@ async def main() -> None:
     pending_sticker_tag: dict[int, str] = {}
     last_reaction_by_chat: dict[int, str] = {}
     sticker_cooldown_by_chat: dict[int, int] = {}
+    turns_since_sticker_by_chat: dict[int, int] = {}
     last_voice_sent_by_chat: dict[int, bool] = {}
     recent_bot_active_threads: dict[tuple[int, int], float] = {}
     _ACTIVE_THREAD_TTL = 300.0
@@ -744,6 +745,7 @@ async def main() -> None:
                     )
         # Human pacing: explicit requests bypass cooldown; spontaneous sends only rest 1 reply (no spam, no robotic 3-turn lock)
         sticker_cooldown_by_chat[chat_id] = 1 if sent_sticker_now else max(0, st_cool - 1)
+        turns_since_sticker_by_chat[chat_id] = 0 if sent_sticker_now else turns_since_sticker_by_chat.get(chat_id, 0) + 1
         _mark_bot_active(message)
 
         # Run deep memory extraction strictly AFTER reply delivery so TTS never competes for CPU/API
@@ -799,6 +801,7 @@ async def main() -> None:
                     voice_mode,
                     reply_ctx,
                     last_voice_sent_by_chat.get(last_msg.chat.id, False),
+                    turns_since_sticker_by_chat.get(last_msg.chat.id, 0),
                 )
             finally:
                 stop_typing.set()
@@ -1391,20 +1394,14 @@ async def main() -> None:
         )
         counts: dict[str, int] = {}
         updated = 0
+        batch_updates: list[tuple[str, str, int, str]] = []
         for i, row in enumerate(rows):
-            new_tag = assigned.get(i)
-            if not new_tag:
-                new_tag = row["tag"]
+            new_tag = assigned.get(i) or row["tag"]
             if new_tag != row["tag"]:
                 updated += 1
-            await asyncio.to_thread(
-                engine.add_sticker,
-                new_tag,
-                row["file_id"],
-                message.from_user.id,
-                row["media_type"],
-            )
+            batch_updates.append((new_tag, row["file_id"], message.from_user.id, row["media_type"]))
             counts[new_tag] = counts.get(new_tag, 0) + 1
+        await asyncio.to_thread(engine.batch_upsert_stickers, batch_updates)
         summary = ", ".join(f"{k}: {v}" for k, v in sorted(counts.items()))
         await status_msg.edit_text(
             f"✅ Qayta tahlil tugadi!\n"
@@ -1724,6 +1721,7 @@ async def main() -> None:
                 media_kind,
                 _extract_reply_context(message, bot_id),
                 last_voice_sent_by_chat.get(message.chat.id, False),
+                turns_since_sticker_by_chat.get(message.chat.id, 0),
             )
         finally:
             stop_typing.set()
@@ -1800,6 +1798,7 @@ async def main() -> None:
                 media_kind,
                 _extract_reply_context(message, bot_id),
                 last_voice_sent_by_chat.get(message.chat.id, False),
+                turns_since_sticker_by_chat.get(message.chat.id, 0),
             )
         finally:
             stop_typing.set()
@@ -1852,6 +1851,7 @@ async def main() -> None:
                 media_kind,
                 _extract_reply_context(message, bot_id),
                 last_voice_sent_by_chat.get(message.chat.id, False),
+                turns_since_sticker_by_chat.get(message.chat.id, 0),
             )
         finally:
             stop_typing.set()
@@ -1898,12 +1898,12 @@ async def main() -> None:
                             list(downloaded),
                         )
                         counts: dict[str, int] = {}
+                        pack_updates: list[tuple[str, str, int, str]] = []
                         for idx, st in enumerate(stickers):
                             st_tag = assigned.get(idx) or classify_sticker_emoji(st.emoji or "") or "tease"
-                            await asyncio.to_thread(
-                                engine.add_sticker, st_tag, st.file_id, message.from_user.id, "sticker"
-                            )
+                            pack_updates.append((st_tag, st.file_id, message.from_user.id, "sticker"))
                             counts[st_tag] = counts.get(st_tag, 0) + 1
+                        await asyncio.to_thread(engine.batch_upsert_stickers, pack_updates)
                         summary = ", ".join(f"{k}: {v}" for k, v in sorted(counts.items()))
                         await status_msg.edit_text(
                             f"✅ To'plam rasmlari tahlil qilinib saqlandi: {sticker_set.title}\n"
@@ -1988,6 +1988,7 @@ async def main() -> None:
                     "sticker",
                     _extract_reply_context(message, bot_id),
                     last_voice_sent_by_chat.get(message.chat.id, False),
+                    turns_since_sticker_by_chat.get(message.chat.id, 0),
                 )
             else:
                 result = await asyncio.to_thread(
@@ -2000,6 +2001,7 @@ async def main() -> None:
                     voice_mode,
                     _extract_reply_context(message, bot_id),
                     last_voice_sent_by_chat.get(message.chat.id, False),
+                    turns_since_sticker_by_chat.get(message.chat.id, 0),
                 )
         finally:
             stop_typing.set()
@@ -2055,6 +2057,7 @@ async def main() -> None:
                     "pdf",
                     _extract_reply_context(message, bot_id),
                     last_voice_sent_by_chat.get(message.chat.id, False),
+                    turns_since_sticker_by_chat.get(message.chat.id, 0),
                 )
             else:
                 decoded = raw_bytes.decode("utf-8", errors="ignore")[:12000]
@@ -2073,6 +2076,7 @@ async def main() -> None:
                     voice_mode,
                     _extract_reply_context(message, bot_id),
                     last_voice_sent_by_chat.get(message.chat.id, False),
+                    turns_since_sticker_by_chat.get(message.chat.id, 0),
                 )
         finally:
             stop_typing.set()

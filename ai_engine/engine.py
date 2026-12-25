@@ -653,6 +653,7 @@ class JishukaEngine:
         voice_mode: str = "auto",
         reply_context: str = "",
         recent_was_voice: bool = False,
+        turns_since_sticker: int = 0,
     ) -> ReplyResult:
         """Process a user message with 3-layer memory and return structured ReplyResult."""
         ctx = self.memory.get_turn_context(user_id, tg_name, chat_id=chat_id, msg_limit=12)
@@ -770,6 +771,17 @@ class JishukaEngine:
                 asked_sticker = is_explicit_sticker_request(text)
                 sticker_tag = resolve_saved_sticker_tag(parsed["sticker_tag"] or "", set(sticker_tags))
                 if asked_sticker and not sticker_tag:
+                    sticker_tag = _pick_mood_sticker_tag(final_mood, set(sticker_tags))
+                elif (
+                    not sticker_tag
+                    and sticker_tags
+                    and "```" not in visible_text
+                    and len(visible_text) <= 280
+                    and (
+                        turns_since_sticker >= 4
+                        or (turns_since_sticker == 3 and random.random() < 0.60)
+                    )
+                ):
                     sticker_tag = _pick_mood_sticker_tag(final_mood, set(sticker_tags))
                 if final_mood == "annoyed" and reaction in {"🤣", "😂", "😁", "🥰", "😍"}:
                     reaction = "🤨"
@@ -962,6 +974,7 @@ class JishukaEngine:
         media_kind: str = "",
         reply_context: str = "",
         recent_was_voice: bool = False,
+        turns_since_sticker: int = 0,
     ) -> ReplyResult:
         """Process an image, GIF, sticker, video, PDF, or voice message via Gemini multimodal, preserving summary in memory."""
         ctx = self.memory.get_turn_context(user_id, tg_name, chat_id=chat_id, msg_limit=12)
@@ -1178,6 +1191,16 @@ class JishukaEngine:
             asked_sticker = is_explicit_sticker_request(caption)
             sticker_tag = resolve_saved_sticker_tag(parsed["sticker_tag"] or "", set(sticker_tags))
             if asked_sticker and not sticker_tag:
+                sticker_tag = _pick_mood_sticker_tag(final_mood, set(sticker_tags))
+            elif (
+                not sticker_tag
+                and sticker_tags
+                and not media_failed
+                and (
+                    turns_since_sticker >= 4
+                    or (turns_since_sticker == 3 and random.random() < 0.60)
+                )
+            ):
                 sticker_tag = _pick_mood_sticker_tag(final_mood, set(sticker_tags))
             bubbles = [sanitize_uzbek_reply(b) for b in parsed["bubbles"] if sanitize_uzbek_reply(b)]
             if bubbles:
@@ -1574,6 +1597,10 @@ class JishukaEngine:
     ) -> None:
         """Save a Telegram sticker or GIF animation under a tag."""
         self.memory.add_sticker(tag, file_id, added_by, media_type=media_type)
+
+    def batch_upsert_stickers(self, items: list[tuple[str, str, int, str]]) -> None:
+        """Save multiple Telegram sticker/GIF tag updates in a single reconnect-safe batch."""
+        self.memory.batch_upsert_stickers(items)
 
     def get_random_sticker_item(self, tag: str) -> dict[str, str] | None:
         """Pick a saved sticker/GIF item ({file_id, media_type}) by tag."""

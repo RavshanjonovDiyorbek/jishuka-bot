@@ -414,10 +414,25 @@ class AIImprovementsTests(unittest.TestCase):
         self.assertEqual(assigned[13], "blush")  # omitted by Vision -> emoji 😊 fallback
         self.assertEqual(assigned[14], "laugh")  # no bytes -> emoji 😂 fallback
 
-        # list_all_stickers returns saved rows
+        # list_all_stickers & batch_upsert_stickers work cleanly
         self.engine.add_sticker("blush", "fid_a", 1, "sticker")
+        self.engine.batch_upsert_stickers([("laugh", "fid_a", 1, "sticker"), ("shock", "fid_b", 1, "animation")])
         all_rows = self.engine.list_all_stickers()
-        self.assertEqual(all_rows, [{"file_id": "fid_a", "tag": "blush", "media_type": "sticker"}])
+        self.assertEqual(len(all_rows), 2)
+        tags_by_id = {r["file_id"]: r["tag"] for r in all_rows}
+        self.assertEqual(tags_by_id, {"fid_a": "laugh", "fid_b": "shock"})
+
+        # After 4 consecutive turns without a sticker, engine naturally attaches a mood-matched sticker
+        stub_auto = MagicMock()
+        stub_auto.model = "gemini-3.5-flash-lite"
+        stub_auto.generate_reply.return_value = "[mood:warm] Xo'p, tushundim!"
+        self.engine.gemini = stub_auto
+        res_auto = self.engine.reply_rich(58, "Diyor", "yaxshi", chat_id=58, turns_since_sticker=4)
+        self.assertIsNotNone(res_auto.sticker_tag)
+        self.assertIn(res_auto.sticker_tag, {"laugh", "shock"})
+
+        # Minor Uzbek spacing typos caught cleanly
+        self.assertEqual(sanitize_uzbek_reply("ishonmas ang, ketasan mi"), "ishonmasang, ketasanmi")
 
         # 2. guard fixes 'qo 'yib', 'uzing', echoed 'sho'xvorstansan', and removes laughing emojis on scolding replies
         cleaned = sanitize_uzbek_reply("Gapingni qara! Uzing sho'xvorstansan-a, qo 'yib so'kinishga o'tma! 🤣")

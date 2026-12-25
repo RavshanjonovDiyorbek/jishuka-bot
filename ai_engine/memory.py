@@ -84,7 +84,7 @@ class MemoryStore:
     def _exec(self, sql: str, params: tuple[Any, ...] = ()) -> None:
         prepared = self._prepare_sql(sql)
         with self._lock:
-            for attempt in range(2):
+            for attempt in range(3):
                 try:
                     if self.is_postgres:
                         cur = self._conn.cursor()
@@ -97,8 +97,8 @@ class MemoryStore:
                             self._conn.execute(prepared, params)
                     return
                 except Exception as err:
-                    if self.is_postgres and attempt == 0:
-                        logger.warning("PostgreSQL exec error (%s), reconnecting...", err)
+                    if self.is_postgres and attempt < 2:
+                        logger.warning("PostgreSQL exec error (%s), reconnecting (attempt %d)...", err, attempt + 1)
                         self._reconnect_pg()
                         continue
                     raise
@@ -106,7 +106,7 @@ class MemoryStore:
     def _fetchone(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
         prepared = self._prepare_sql(sql)
         with self._lock:
-            for attempt in range(2):
+            for attempt in range(3):
                 try:
                     cur = self._conn.cursor()
                     try:
@@ -121,8 +121,8 @@ class MemoryStore:
                     finally:
                         cur.close()
                 except Exception as err:
-                    if self.is_postgres and attempt == 0:
-                        logger.warning("PostgreSQL fetchone error (%s), reconnecting...", err)
+                    if self.is_postgres and attempt < 2:
+                        logger.warning("PostgreSQL fetchone error (%s), reconnecting (attempt %d)...", err, attempt + 1)
                         self._reconnect_pg()
                         continue
                     raise
@@ -131,7 +131,7 @@ class MemoryStore:
     def _fetchall(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         prepared = self._prepare_sql(sql)
         with self._lock:
-            for attempt in range(2):
+            for attempt in range(3):
                 try:
                     cur = self._conn.cursor()
                     try:
@@ -144,8 +144,8 @@ class MemoryStore:
                     finally:
                         cur.close()
                 except Exception as err:
-                    if self.is_postgres and attempt == 0:
-                        logger.warning("PostgreSQL fetchall error (%s), reconnecting...", err)
+                    if self.is_postgres and attempt < 2:
+                        logger.warning("PostgreSQL fetchall error (%s), reconnecting (attempt %d)...", err, attempt + 1)
                         self._reconnect_pg()
                         continue
                     raise
@@ -973,6 +973,61 @@ class MemoryStore:
             """,
             (clean_tag, file_id, clean_type, added_by, _utc_now()),
         )
+
+    def batch_upsert_stickers(self, items: list[tuple[str, str, int, str]]) -> None:
+        """Persist multiple sticker/GIF tag updates with fresh reconnect safety for Neon/PgBouncer."""
+        if not items:
+            return
+        now = _utc_now()
+        cleaned: list[tuple[str, str, str, int, str]] = []
+        for tag, file_id, added_by, media_type in items:
+            ct = (tag or "").strip().lower()
+            cm = (media_type or "sticker").strip().lower()
+            if cm not in {"sticker", "animation"}:
+                cm = "sticker"
+            if ct and file_id:
+                cleaned.append((ct, file_id, cm, int(added_by), now))
+        if not cleaned:
+            return
+        if self.is_postgres:
+            # One multi-row upsert avoids dozens of sequential unnamed prepared statements on PgBouncer
+            for start in range(0, len(cleaned), 25):
+                chunk = cleaned[start : start + 25]
+                placeholders = ", ".join("(%s, %s, %s, %s, %s)" for _ in chunk)
+                params: list[Any] = []
+                for row in chunk:
+                    params.extend(row)
+                sql = (
+                    f"INSERT INTO stickers (tag, file_id, media_type, added_by, created_at) "
+                    f"VALUES {placeholders} "
+                    f"ON CONFLICT (file_id) DO UPDATE SET tag = EXCLUDED.tag, media_type = EXCLUDED.media_type"
+                )
+                with self._lock:
+                    for attempt in range(3):
+                        try:
+                            cur = self._conn.cursor()
+                            try:
+                                cur.execute(sql, tuple(params))
+                            finally:
+                                cur.close()
+                            break
+                        except Exception as err:
+                            if attempt < 2:
+                                logger.warning("PostgreSQL batch sticker error (%s), reconnecting...", err)
+                                self._reconnect_pg()
+                                continue
+                            raise
+            return
+        with self._lock:
+            with self._conn:
+                self._conn.executemany(
+                    """
+                    INSERT INTO stickers (tag, file_id, media_type, added_by, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT (file_id) DO UPDATE SET tag = excluded.tag, media_type = excluded.media_type
+                    """,
+                    cleaned,
+                )
 
     def get_random_sticker_item(self, tag: str) -> dict[str, str] | None:
         """Pick a random saved sticker or GIF animation item matching tag."""
