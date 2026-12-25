@@ -118,9 +118,6 @@ _TASHKENT_SUFFIX_SWAPS: list[tuple[re.Pattern[str], Any]] = [
 ]
 
 _LORE_PHONETICS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\bOvergeared\b", re.IGNORECASE), "Overgird"),
-    (re.compile(r"\bBow\s+Saint\b", re.IGNORECASE), "Bou Seynt"),
-    (re.compile(r"\bSatisfy\b", re.IGNORECASE), "Satisfay"),
     (re.compile(r"\bJishuka\b", re.IGNORECASE), "Jishuka"),
 ]
 

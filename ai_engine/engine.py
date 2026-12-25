@@ -22,12 +22,21 @@ from ai_engine.knowledge import (
 )
 from ai_engine.memory import MemoryStore
 from ai_engine.nlp import TfidfIndex, analyze_sentiment, extract_facts, normalize_text
+from ai_engine.sticker_ai import (
+    STICKER_TAGS,
+    classify_sticker_emoji,
+    normalize_sticker_tag,
+    resolve_saved_sticker_tag,
+)
 from ai_engine.web_tools import (
     extract_urls,
     fetch_daily_ai_news_headlines,
     fetch_url_context,
     needs_web_search,
 )
+from ai_engine.zanslab_client import ZanslabClient
+
+VALID_AI_PROVIDERS: tuple[str, ...] = ("auto", "gemini", "zanslab", "local")
 
 logger = logging.getLogger("jishuka-engine")
 
@@ -133,12 +142,21 @@ class JishukaEngine:
         owner_ids: set[int] | None = None,
         timezone: str = "Asia/Tashkent",
         gemini_api_keys: list[str] | tuple[str, ...] | None = None,
+        zanslab_api_key: str = "",
+        zanslab_base_url: str = "https://zanslab.id/v1",
+        zanslab_model: str = "de/deepseek-v4.1-flash",
+        default_ai_provider: str = "auto",
     ) -> None:
         self.memory = MemoryStore(db_path, database_url=database_url)
         self.index = TfidfIndex()
         self._learned_map: dict[str, str] = {}
         self.owner_ids: set[int] = set(owner_ids) if owner_ids else set()
         self.timezone = timezone
+        self.default_ai_provider = (
+            default_ai_provider.strip().lower()
+            if default_ai_provider and default_ai_provider.strip().lower() in VALID_AI_PROVIDERS
+            else "auto"
+        )
         merged_keys: list[str] = []
         for k in list(gemini_api_keys or ()) + ([gemini_api_key] if gemini_api_key.strip() else []):
             ks = str(k).strip()
@@ -147,7 +165,154 @@ class JishukaEngine:
         self.gemini: GeminiClient | None = (
             GeminiClient(merged_keys, gemini_model) if merged_keys else None
         )
+        self.zanslab: ZanslabClient | None = (
+            ZanslabClient(zanslab_api_key, base_url=zanslab_base_url, model=zanslab_model)
+            if zanslab_api_key.strip()
+            else None
+        )
         self.rebuild_index()
+
+    def get_ai_provider(self) -> str:
+        """Return currently selected AI provider mode ('auto', 'gemini', 'zanslab', 'local')."""
+        raw = self.memory.get_setting("ai_provider", self.default_ai_provider).strip().lower()
+        return raw if raw in VALID_AI_PROVIDERS else self.default_ai_provider
+
+    def set_ai_provider(self, mode: str) -> str:
+        """Persist selected AI provider mode and return the normalized value."""
+        clean = (mode or "").strip().lower()
+        if clean not in VALID_AI_PROVIDERS:
+            raise ValueError(f"Unsupported AI provider: {mode}")
+        self.memory.set_setting("ai_provider", clean)
+        return clean
+
+    def _has_active_llm(self) -> bool:
+        mode = self.get_ai_provider()
+        if mode == "local":
+            return False
+        return (self.gemini is not None) or (self.zanslab is not None)
+
+    def get_ai_mode_label(self) -> str:
+        """Return a human-readable label for the active AI mode."""
+        mode = self.get_ai_provider()
+        if mode == "local":
+            return "Lokal NLP"
+        if mode == "zanslab":
+            if self.zanslab is not None:
+                return f"Zanslab ({self.zanslab.model})"
+            if self.gemini is not None:
+                return f"Gemini ({self.gemini.model})"
+            return "Lokal NLP"
+        if mode == "gemini":
+            if self.gemini is not None:
+                return f"Gemini ({self.gemini.model})"
+            if self.zanslab is not None:
+                return f"Zanslab ({self.zanslab.model})"
+            return "Lokal NLP"
+        # auto
+        if self.gemini is not None:
+            return f"Gemini ({self.gemini.model})"
+        if self.zanslab is not None:
+            return f"Zanslab ({self.zanslab.model})"
+        return "Lokal NLP"
+
+    def _ordered_llm_clients(
+        self,
+        media_bytes: bytes | None = None,
+        media_mime: str | None = None,
+        use_google_search: bool = False,
+    ) -> list[tuple[str, Any]]:
+        mode = self.get_ai_provider()
+        if mode == "local":
+            return []
+        is_non_image_media = bool(
+            media_bytes and media_mime and not media_mime.lower().startswith("image/")
+        )
+        candidates: list[tuple[str, Any]] = []
+        if mode == "zanslab" and not is_non_image_media and not use_google_search:
+            if self.zanslab is not None:
+                candidates.append(("zanslab", self.zanslab))
+            if self.gemini is not None:
+                candidates.append(("gemini", self.gemini))
+        else:
+            if self.gemini is not None:
+                candidates.append(("gemini", self.gemini))
+            if self.zanslab is not None and not is_non_image_media:
+                candidates.append(("zanslab", self.zanslab))
+        return candidates
+
+    def _llm_generate_reply(
+        self,
+        system_prompt: str,
+        history: list[dict[str, str]],
+        user_text: str,
+        media_bytes: bytes | None = None,
+        media_mime: str | None = None,
+        use_google_search: bool = False,
+    ) -> tuple[str | None, str]:
+        for name, client in self._ordered_llm_clients(
+            media_bytes=media_bytes,
+            media_mime=media_mime,
+            use_google_search=use_google_search,
+        ):
+            try:
+                if media_bytes and media_mime:
+                    res = client.generate_reply(
+                        system_prompt,
+                        history,
+                        user_text,
+                        media_bytes=media_bytes,
+                        media_mime=media_mime,
+                    )
+                elif use_google_search:
+                    res = client.generate_reply(
+                        system_prompt,
+                        history,
+                        user_text,
+                        use_google_search=True,
+                    )
+                else:
+                    res = client.generate_reply(system_prompt, history, user_text)
+                if res:
+                    return res, name
+            except Exception as err:
+                logger.warning("LLM provider '%s' failed: %s", name, err)
+        return None, ""
+
+    def _llm_generate_grounded_text(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int = 4096,
+        use_search_tool: bool = False,
+    ) -> str | None:
+        for name, client in self._ordered_llm_clients(use_google_search=use_search_tool):
+            try:
+                res = client.generate_grounded_text(
+                    system_prompt, user_prompt, max_tokens=max_tokens, use_search_tool=use_search_tool
+                )
+                if res:
+                    return res
+            except Exception as err:
+                logger.warning("Grounded LLM provider '%s' failed: %s", name, err)
+        return None
+
+    def _llm_extract_memory_delta(
+        self,
+        messages: list[dict[str, str]],
+        facts: dict[str, str],
+        summary: str,
+        current_utc_iso: str,
+    ) -> dict[str, Any] | None:
+        for name, client in self._ordered_llm_clients():
+            try:
+                res = client.extract_memory_delta(
+                    messages, facts, summary, current_utc_iso=current_utc_iso
+                )
+                if res:
+                    return res
+            except Exception as err:
+                logger.warning("Memory LLM provider '%s' failed: %s", name, err)
+        return None
 
     def _needs_memory_recall(self, text: str) -> bool:
         lowered = text.lower()
@@ -165,6 +330,8 @@ class JishukaEngine:
         """Close storage and HTTP connections cleanly."""
         if self.gemini is not None and hasattr(self.gemini, "close"):
             self.gemini.close()
+        if self.zanslab is not None and hasattr(self.zanslab, "close"):
+            self.zanslab.close()
         self.memory.close()
 
     def rebuild_index(self) -> None:
@@ -189,7 +356,7 @@ class JishukaEngine:
     def _format_template(self, template: str, user: dict[str, Any], facts: dict[str, str]) -> str:
         name = self._display_name(user, facts)
         rank = get_rank(int(user.get("affinity", 10)))
-        favorite = facts.get("favorite", "kamonchilik")
+        favorite = facts.get("favorite", "kofe va musiqa")
         fav_note = (
             f"Yana {facts['favorite']}ni yaxshi ko'rishingni ham eslab qolganman 😉"
             if "favorite" in facts
@@ -269,9 +436,9 @@ class JishukaEngine:
         elif matched_intent == "user_sad" or sentiment == "sad":
             affinity += 1
             mood = "warm"
-        elif matched_intent in {"archery", "training", "overgeared_guild", "satisfy"}:
+        elif matched_intent in {"tashkent_life", "music_movies", "hobbies", "coffee_food"}:
             affinity += 1
-            mood = "battle"
+            mood = "confident"
         else:
             affinity += 1
             if mood == "annoyed":
@@ -384,8 +551,8 @@ class JishukaEngine:
                 message_count=next_count,
             )
 
-        # 3. Hybrid Gemini AI mode
-        if self.gemini is not None:
+        # 3. Hybrid LLM mode (Gemini / Zanslab DeepSeek / Auto)
+        if self._has_active_llm():
             intent_matches = [lbl for lbl, sc in scores if lbl.startswith("intent:") and sc >= INTENT_THRESHOLD]
             top_intent = intent_matches[0].split(":", 1)[1] if intent_matches else None
             new_affinity, new_mood = self._update_emotion_and_affinity(user, sentiment, top_intent)
@@ -441,10 +608,9 @@ class JishukaEngine:
                 web_context=web_context,
             )
             use_search = needs_web_search(text)
-            if use_search:
-                gemini_reply = self.gemini.generate_reply(system_prompt, history, text, use_google_search=True)
-            else:
-                gemini_reply = self.gemini.generate_reply(system_prompt, history, text)
+            gemini_reply, used_provider = self._llm_generate_reply(
+                system_prompt, history, text, use_google_search=use_search
+            )
             if gemini_reply:
                 parsed = parse_dual_reply(gemini_reply)
                 ai_mood = parsed["mood"]
@@ -453,7 +619,7 @@ class JishukaEngine:
                 visible_text = dedupe_opener(sanitize_uzbek_reply(str(parsed["text"])), recent_bot)
                 voice_script = sanitize_uzbek_reply(str(parsed["voice_script"]))
                 reaction = parsed["reaction"]
-                sticker_tag = parsed["sticker_tag"]
+                sticker_tag = resolve_saved_sticker_tag(parsed["sticker_tag"] or "", set(sticker_tags))
                 cleaned_bubbles = [
                     sanitize_uzbek_reply(b) for b in parsed["bubbles"] if sanitize_uzbek_reply(b)
                 ]
@@ -477,8 +643,9 @@ class JishukaEngine:
                     last_user_msg_at=now_iso,
                     proactive_streak=0,
                 )
-                self.memory.add_message(user_id, "user", text, "gemini", chat_id=chat_id)
-                self.memory.add_message(user_id, "bot", visible_text, "gemini", chat_id=chat_id)
+                src_tag = used_provider or "gemini"
+                self.memory.add_message(user_id, "user", text, src_tag, chat_id=chat_id)
+                self.memory.add_message(user_id, "bot", visible_text, src_tag, chat_id=chat_id)
                 return ReplyResult(
                     text=visible_text,
                     voice_script=voice_script,
@@ -686,10 +853,10 @@ class JishukaEngine:
         if new_mood == "annoyed":
             new_mood = "playful"
 
-        if self.gemini is None:
+        if not self._has_active_llm():
             if is_audio:
                 fallback = (
-                    "Voy, ovozli xabaringni eshitgim kelgandi, lekin hozir Gemini ulanmagan ekan — matn qilib yozib yubor!"
+                    "Voy, ovozli xabaringni eshitgim kelgandi, lekin hozir AI ulanmagan ekan — matn qilib yozib yubor!"
                 )
             elif is_video:
                 fallback = (
@@ -781,7 +948,7 @@ class JishukaEngine:
             sticker_tags=sticker_tags,
         )
 
-        raw_reply = self.gemini.generate_reply(
+        raw_reply, _ = self._llm_generate_reply(
             system_prompt,
             history,
             prompt_text,
@@ -807,7 +974,7 @@ class JishukaEngine:
             visible_text = sanitize_uzbek_reply(str(parsed["text"]))
             voice_script = sanitize_uzbek_reply(str(parsed["voice_script"]))
             reaction = parsed["reaction"]
-            sticker_tag = parsed["sticker_tag"]
+            sticker_tag = resolve_saved_sticker_tag(parsed["sticker_tag"] or "", set(sticker_tags))
             bubbles = [sanitize_uzbek_reply(b) for b in parsed["bubbles"] if sanitize_uzbek_reply(b)]
             if not bubbles and visible_text:
                 bubbles = [visible_text]
@@ -886,8 +1053,8 @@ class JishukaEngine:
         ).text
 
     def refresh_memory_background(self, user_id: int, chat_id: int = 0) -> None:
-        """Run Gemini JSON memory extraction in background to update facts, episodic events, and summary."""
-        if self.gemini is None:
+        """Run AI JSON memory extraction in background to update facts, episodic events, and summary."""
+        if not self._has_active_llm():
             return
         try:
             ctx = self.memory.get_turn_context(user_id, "", chat_id=chat_id, msg_limit=14)
@@ -895,7 +1062,7 @@ class JishukaEngine:
             facts = ctx["facts"]
             messages = ctx["messages"]
             summary = str(user.get("summary") or "")
-            delta = self.gemini.extract_memory_delta(messages, facts, summary, current_utc_iso=_utc_now())
+            delta = self._llm_extract_memory_delta(messages, facts, summary, current_utc_iso=_utc_now())
             if not delta:
                 return
 
@@ -940,7 +1107,7 @@ class JishukaEngine:
         voice_mode: str = "auto",
     ) -> ReplyResult | None:
         """Generate a natural unprompted check-in or event follow-up message from Jishuka."""
-        if self.gemini is None:
+        if not self._has_active_llm():
             return None
         ctx = self.memory.get_turn_context(user_id, "", chat_id=user_id, msg_limit=8)
         user = ctx["user"]
@@ -974,7 +1141,7 @@ class JishukaEngine:
             summary=str(user.get("summary") or ""),
             episodic_memories=[str(r["event_text"]) for r in episodic_rows],
         )
-        raw_reply = self.gemini.generate_reply(system_prompt, history, instruction)
+        raw_reply, _ = self._llm_generate_reply(system_prompt, history, instruction)
         if not raw_reply:
             return None
 
@@ -1016,7 +1183,7 @@ class JishukaEngine:
         display_name = self._display_name(user, facts)
         mood = str(user.get("mood", "warm"))
 
-        if self.gemini is not None:
+        if self._has_active_llm():
             mood_label = str(MOODS.get(mood, MOODS["warm"])["label"])
             system_prompt = build_system_prompt(
                 user_name=display_name,
@@ -1032,7 +1199,7 @@ class JishukaEngine:
                 f"Foydalanuvchi oldin shuni eslatib qo'yishingni so'ragan edi: '{reminder_text}'. "
                 "Endi vaqti bo'ldi! Jishuka sifatida tabiiy, jonli va qisqa qilib eslatib yubor."
             )
-            raw_reply = self.gemini.generate_reply(system_prompt, history, instruction)
+            raw_reply, _ = self._llm_generate_reply(system_prompt, history, instruction)
             if raw_reply:
                 parsed = parse_dual_reply(raw_reply)
                 final_mood = parsed["mood"] if (parsed["mood"] and parsed["mood"] in MOODS) else mood
@@ -1091,7 +1258,7 @@ class JishukaEngine:
             "mood_label": mood_label,
             "message_count": int(user.get("message_count", 0)),
             "facts": facts,
-            "ai_mode": f"Gemini ({self.gemini.model})" if self.gemini else "Lokal NLP",
+            "ai_mode": self.get_ai_mode_label(),
             "db_backend": self.memory.db_backend,
             "is_owner": user_id in self.owner_ids,
         }
@@ -1184,6 +1351,74 @@ class JishukaEngine:
         """Return sticker counts per tag."""
         return self.memory.list_sticker_tags()
 
+    def classify_sticker_media(
+        self,
+        media_bytes: bytes | None,
+        media_mime: str | None,
+        emoji: str = "",
+        set_title: str = "",
+        is_gif: bool = False,
+    ) -> tuple[str, str]:
+        """Automatically classify a sticker or GIF into one of the canonical mood tags."""
+        emoji_guess = classify_sticker_emoji(emoji)
+        allowed = ", ".join(STICKER_TAGS)
+        if media_bytes and media_mime and self._has_active_llm():
+            kind = "GIF animatsiya" if is_gif else "stiker"
+            sys_p = (
+                "Sen Telegram stiker va GIF kayfiyatini aniqlaydigan yordamchisan. "
+                f"Faqat bitta qator qaytar: TAG|qisqa o'zbekcha izoh\n"
+                f"Ruxsat etilgan TAG lar: {allowed}"
+            )
+            user_p = (
+                f"Bu {kind}ni diqqat bilan ko'rib, qaysi kayfiyat/emotsiyaga eng mos kelishini aniqlagin. "
+                f"Emoji: {emoji or 'yoq'} | To'plam: {set_title or 'yoq'}"
+            )
+            raw, _ = self._llm_generate_reply(
+                sys_p, [], user_p, media_bytes=media_bytes, media_mime=media_mime
+            )
+            if raw:
+                first_line = raw.strip().splitlines()[0].strip()
+                if "|" in first_line:
+                    tag_part, reason_part = first_line.split("|", 1)
+                else:
+                    tag_part, reason_part = first_line, ""
+                norm = normalize_sticker_tag(tag_part)
+                if norm:
+                    return norm, (reason_part.strip()[:80] or "AI tasvir tahlili")
+        if emoji_guess:
+            return emoji_guess, f"emoji ({emoji})"
+        return ("cool" if is_gif else "tease"), "standart"
+
+    def classify_sticker_pack_emojis(
+        self,
+        pack_title: str,
+        items: list[tuple[int, str]],
+    ) -> dict[int, str]:
+        """Batch-classify unmapped sticker pack emojis into canonical mood tags in one LLM call."""
+        result: dict[int, str] = {}
+        if not items or not self._has_active_llm():
+            return result
+        lines = "\n".join(f"{idx}:{emo or '?'}" for idx, emo in items[:80])
+        allowed = ", ".join(STICKER_TAGS)
+        sys_p = (
+            "Sen Telegram stiker to'plamidagi emojilarni kayfiyat tegiga ajratasan. "
+            f"Ruxsat etilgan teglar: {allowed}\n"
+            "Har bir qator uchun faqat `raqam:teg` formatida javob ber."
+        )
+        user_p = f"To'plam nomi: {pack_title}\nRo'yxat:\n{lines}"
+        raw, _ = self._llm_generate_reply(sys_p, [], user_p)
+        if raw:
+            for line in raw.splitlines():
+                if ":" not in line:
+                    continue
+                k, v = line.split(":", 1)
+                ks = k.strip()
+                if ks.isdigit():
+                    norm = normalize_sticker_tag(v)
+                    if norm:
+                        result[int(ks)] = norm
+        return result
+
     def search_memory(
         self,
         query: str,
@@ -1213,7 +1448,9 @@ class JishukaEngine:
             "stats": stats,
             "users": users,
             "key_pool": key_pool,
-            "ai_model": self.gemini.model if self.gemini else "Lokal NLP",
+            "ai_model": self.get_ai_mode_label(),
+            "ai_provider": self.get_ai_provider(),
+            "has_zanslab": self.zanslab is not None,
         }
 
     def get_dashboard_user(self, user_id: int) -> dict[str, Any]:
@@ -1274,7 +1511,7 @@ class JishukaEngine:
         voice_mode: str = "auto",
     ) -> ReplyResult | None:
         """Generate a rich multimodal first comment (text/voice/reaction/sticker) by Jishuka for a channel post."""
-        if self.gemini is None:
+        if not self._has_active_llm():
             return None
         cleaned_post = (post_text or "").strip()
         if not cleaned_post and not (media_bytes and media_mime):
@@ -1289,7 +1526,7 @@ class JishukaEngine:
         )
 
         system_prompt = (
-            "Sen Jishukasan — 21 yoshli Toshkentlik aqlli, sho'x, o'ziga ishongan qiz (Overgeared / Bow Saint). "
+            "Sen Jishukasan — 21 yoshli Toshkentlik oddiy, tirik, aqlli, sho'x va o'ziga ishongan qizsan (haqiqiy hayotda yashaysan, hech qanday o'yin/anime/boshqa dunyo qahramoni emassan). "
             "Hozir adminning Telegram kanalidagi yangi post ostiga BIRINCHI bo'lib qisqa, jonli kommentariya yozyapsan.\n"
             "QOIDALAR:\n"
             "- Faqat 1-2 ta tabiiy, o'tkir, samimiy yoki hazilkash o'zbekcha gap yoz (uzun maqola yozma).\n"
@@ -1328,7 +1565,7 @@ class JishukaEngine:
                 f"Shu {kind_noun}ni diqqat bilan tahlil qilib qisqa va jonli birinchi kommentariya yoz:"
             )
 
-        raw = self.gemini.generate_reply(
+        raw, _ = self._llm_generate_reply(
             system_prompt,
             [],
             user_prompt,
@@ -1345,7 +1582,7 @@ class JishukaEngine:
         raw_mood = str(parsed.get("mood") or "").lower()
         final_mood = raw_mood if raw_mood in MOODS else "playful"
         raw_sticker = parsed.get("sticker_tag")
-        sticker_tag = raw_sticker if raw_sticker and raw_sticker in sticker_tags else None
+        sticker_tag = resolve_saved_sticker_tag(str(raw_sticker or ""), set(sticker_tags))
         bubbles = [sanitize_uzbek_reply(b) for b in (parsed.get("bubbles") or []) if sanitize_uzbek_reply(b)]
         if not bubbles:
             bubbles = [visible_text]
@@ -1389,7 +1626,7 @@ class JishukaEngine:
 
     def generate_daily_ai_news(self, local_date_str: str) -> str | None:
         """Generate a daily high-signal Google, Antigravity & AI news digest in Uzbek from live RSS feeds."""
-        if self.gemini is None:
+        if not self._has_active_llm():
             return None
         headlines = fetch_daily_ai_news_headlines(max_per_feed=6)
         headline_lines: list[str] = []
@@ -1421,7 +1658,7 @@ class JishukaEngine:
             f"Shular ichidan eng muhim 5-7 tasini saralab, chiroyli Telegram kanal posti yoz "
             f"(sarlavha: '🚀 Kunlik AI & Google Yangiliklari — {local_date_str}')."
         )
-        digest = self.gemini.generate_grounded_text(
+        digest = self._llm_generate_grounded_text(
             system_prompt, user_prompt, max_tokens=4096, use_search_tool=False
         )
         if not digest:

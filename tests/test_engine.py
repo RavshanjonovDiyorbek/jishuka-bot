@@ -50,11 +50,13 @@ class JishukaEngineTests(unittest.TestCase):
         history = self.engine.memory.get_recent_messages(1, limit=2)
         self.assertEqual(history[0]["intent"], "greeting")
 
-    def test_overgeared_lore_grid_and_archery(self) -> None:
-        r_grid = self.engine.reply(2, "Fan", "Grid kim o'zi?")
-        self.assertIn("Grid", r_grid)
-        r_bow = self.engine.reply(2, "Fan", "kamon otish qobiliyating qanday?")
-        self.assertTrue("kamon" in r_bow.lower() or "bow" in r_bow.lower() or "o'q" in r_bow.lower())
+    def test_real_girl_persona_local_intents(self) -> None:
+        r_who = self.engine.reply(2, "Fan", "sen kimsan?")
+        self.assertIn("Toshkent", r_who)
+        self.assertNotIn("Overgeared", r_who)
+        self.assertNotIn("Bow Saint", r_who)
+        r_coffee = self.engine.reply(2, "Fan", "kofe ichamizmi?")
+        self.assertTrue("kofe" in r_coffee.lower() or "latte" in r_coffee.lower() or "kapuchino" in r_coffee.lower())
 
     def test_fact_extraction_and_stoplist_guard(self) -> None:
         # Stoplist must block adjective phrases like "men yaxshiman"
@@ -70,15 +72,16 @@ class JishukaEngineTests(unittest.TestCase):
         self.assertIn("Sardor", recall_reply)
 
     def test_multiturn_pending_context(self) -> None:
-        r1 = self.engine.reply(4, "Shogird", "menga kamon otishni o'rgat")
+        r1 = self.engine.reply(4, "Shogird", "zerikdim")
         self.assertTrue(len(r1) > 0)
         user = self.engine.memory.get_or_create_user(4, "Shogird")
-        self.assertEqual(user["pending_context"], "offer_training")
+        self.assertIn(user["pending_context"], {"offer_chat", "offer_joke"})
+        expected_ctx = user["pending_context"]
 
         r2 = self.engine.reply(4, "Shogird", "ha")
         history = self.engine.memory.get_recent_messages(4, limit=4)
-        self.assertEqual(history[-1]["intent"], "context:offer_training:affirm")
-        self.assertTrue("dars" in r2.lower() or "kamon" in r2.lower() or "nishon" in r2.lower())
+        self.assertEqual(history[-1]["intent"], f"context:{expected_ctx}:affirm")
+        self.assertTrue(len(r2) > 5)
 
         user_after = self.engine.memory.get_or_create_user(4, "Shogird")
         self.assertIsNone(user_after["pending_context"])

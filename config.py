@@ -64,6 +64,10 @@ class Config:
     proactive_enabled: bool
     port: int | None
     host: str = "0.0.0.0"
+    zanslab_api_key: str = ""
+    zanslab_base_url: str = "https://zanslab.id/v1"
+    zanslab_model: str = "de/deepseek-v4.1-flash"
+    ai_provider: str = "auto"
 
 
 def load_config() -> Config:
@@ -100,4 +104,14 @@ def load_config() -> Config:
         proactive_enabled=_parse_bool(os.getenv("PROACTIVE_ENABLED", "true"), default=True),
         port=_parse_port(os.getenv("PORT", "")),
         host=(os.getenv("IP") or os.getenv("HOST") or "0.0.0.0").strip() or "0.0.0.0",
+        zanslab_api_key=os.getenv("ZANSLAB_API_KEY", "").strip(),
+        zanslab_base_url=(
+            os.getenv("ZANSLAB_BASE_URL", "https://zanslab.id/v1").strip().rstrip("/")
+            or "https://zanslab.id/v1"
+        ),
+        zanslab_model=(
+            os.getenv("ZANSLAB_MODEL", "de/deepseek-v4.1-flash").strip()
+            or "de/deepseek-v4.1-flash"
+        ),
+        ai_provider=(os.getenv("AI_PROVIDER", "auto").strip().lower() or "auto"),
     )

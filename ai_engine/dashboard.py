@@ -117,7 +117,7 @@ _DASHBOARD_HTML = """<!doctype html>
 </head>
 <body>
   <header>
-    <h1>🏹 Jishuka AI Control Plane</h1>
+    <h1>🌸 Jishuka AI Control Plane</h1>
     <div style="display:flex;gap:8px;align-items:center;">
       <span class="badge" id="hdr-model">Yuklanmoqda...</span>
       <button class="sec" onclick="loadOverview()">🔄 Yangilash</button>
@@ -129,6 +129,14 @@ _DASHBOARD_HTML = """<!doctype html>
     <section class="card">
       <h2>⚙️ Tezkor Sozlamalar</h2>
       <div class="row">
+        <label>AI Rejimi
+          <select id="set-ai-provider">
+            <option value="auto">Auto (Gemini → Zanslab)</option>
+            <option value="gemini">Gemini</option>
+            <option value="zanslab">Zanslab (DeepSeek)</option>
+            <option value="local">Lokal NLP</option>
+          </select>
+        </label>
         <label>Ovozli javob
           <select id="set-voice-enabled"><option value="on">Yoqilgan (ON)</option><option value="off">O'chirilgan (OFF)</option></select>
         </label>
@@ -212,6 +220,7 @@ async function loadOverview() {
     <div class="card"><div class="stat-lbl">Baza & Teach</div><div class="stat-val">${esc(st.db_backend)} · ${st.total_learned}</div></div>
   `;
   const cfg = data.settings;
+  document.getElementById('set-ai-provider').value = cfg.ai_provider || 'auto';
   document.getElementById('set-voice-enabled').value = cfg.voice_enabled;
   document.getElementById('set-voice-mode').value = cfg.voice_mode;
   document.getElementById('set-tts-provider').value = cfg.tts_provider;
@@ -255,6 +264,7 @@ async function selectUser(uid) {
 
 async function saveSettings() {
   const payload = {
+    ai_provider: document.getElementById('set-ai-provider').value,
     voice_enabled: document.getElementById('set-voice-enabled').value,
     voice_mode: document.getElementById('set-voice-mode').value,
     tts_provider: document.getElementById('set-tts-provider').value,
@@ -329,6 +339,7 @@ def register_dashboard_routes(
         overview = await asyncio.to_thread(engine.get_dashboard_overview)
         overview["has_tts"] = has_tts
         overview["settings"] = {
+            "ai_provider": engine.get_ai_provider(),
             "voice_enabled": engine.get_setting("voice_enabled", "on"),
             "voice_mode": engine.get_setting("voice_mode", cfg.voice_mode),
             "tts_provider": engine.get_setting("tts_provider", cfg.tts_provider),
@@ -366,6 +377,7 @@ def register_dashboard_routes(
             return web.json_response({"error": "invalid json"}, status=400)
 
         allowed: dict[str, set[str]] = {
+            "ai_provider": {"auto", "gemini", "zanslab", "local"},
             "voice_enabled": {"on", "off"},
             "voice_mode": {"auto", "on", "off"},
             "tts_provider": {"elevenlabs", "gemini", "kotib", "fish"},
