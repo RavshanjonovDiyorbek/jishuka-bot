@@ -494,11 +494,17 @@ def _format_stats_text(engine: JishukaEngine, has_tts: bool, default_provider: s
 
 def _format_admins_text(engine: JishukaEngine) -> str:
     admins = engine.list_admins()
-    root_lines = "\n".join(f"  • `{uid}` (Asosiy egasi)" for uid in admins["root"]) or "  (yo'q)"
+    root_lines = (
+        "\n".join(
+            f"  • `{uid}` ({'Asosiy egasi / 1-admin' if engine.is_primary_owner(uid) else 'Qo‘shimcha admin'})"
+            for uid in admins["root"]
+        )
+        or "  (yo'q)"
+    )
     added_lines = "\n".join(f"  • `{uid}`" for uid in admins["added"]) or "  (qo'shilgan adminlar yo'q)"
     return (
         "👥 **Adminlar ro'yxati:**\n\n"
-        f"👑 **Asosiy admin:**\n{root_lines}\n\n"
+        f"👑 **Asosiy adminlar (ADMIN_IDS):**\n{root_lines}\n\n"
         f"🛡 **Qo'shilgan adminlar:**\n{added_lines}\n\n"
         "Qo'shish: `/addadmin ID`\nO'chirish: `/deladmin ID`"
     )
@@ -537,6 +543,7 @@ async def main() -> None:
         zanslab_base_url=cfg.zanslab_base_url,
         zanslab_model=cfg.zanslab_model,
         default_ai_provider=cfg.ai_provider,
+        primary_owner_id=cfg.primary_owner_id,
     )
     tts_keys = cfg.gemini_api_keys or ([cfg.gemini_api_key] if cfg.gemini_api_key else [])
     gemini_tts = GeminiTTS(tts_keys, cfg.gemini_tts_voice) if tts_keys else None

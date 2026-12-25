@@ -234,18 +234,30 @@ class JishukaEngine:
         gemini_api_key: str = "",
         gemini_model: str = "gemini-3.5-flash-lite",
         database_url: str = "",
-        owner_ids: set[int] | None = None,
+        owner_ids: set[int] | list[int] | tuple[int, ...] | None = None,
         timezone: str = "Asia/Tashkent",
         gemini_api_keys: list[str] | tuple[str, ...] | None = None,
         zanslab_api_key: str = "",
         zanslab_base_url: str = "https://zanslab.id/v1",
         zanslab_model: str = "de/deepseek-v4.1-flash",
         default_ai_provider: str = "auto",
+        primary_owner_id: int | None = None,
     ) -> None:
         self.memory = MemoryStore(db_path, database_url=database_url)
         self.index = TfidfIndex()
         self._learned_map: dict[str, str] = {}
         self.owner_ids: set[int] = set(owner_ids) if owner_ids else set()
+        if primary_owner_id is not None:
+            self.primary_owner_id: int | None = int(primary_owner_id)
+            self.owner_ids.add(self.primary_owner_id)
+        elif isinstance(owner_ids, (list, tuple)) and owner_ids:
+            self.primary_owner_id = int(owner_ids[0])
+        elif len(self.owner_ids) == 1:
+            self.primary_owner_id = next(iter(self.owner_ids))
+        elif len(self.owner_ids) > 1:
+            self.primary_owner_id = sorted(self.owner_ids)[0]
+        else:
+            self.primary_owner_id = None
         self.timezone = timezone
         self.default_ai_provider = (
             default_ai_provider.strip().lower()
@@ -710,7 +722,7 @@ class JishukaEngine:
         facts = ctx["facts"]
         episodic_rows = ctx["episodic"]
         history = ctx["messages"]
-        is_owner = user_id in self.owner_ids
+        is_owner = self.is_primary_owner(user_id)
         now_iso = _utc_now()
 
         # 1. Extract & store deterministic facts
@@ -1063,7 +1075,7 @@ class JishukaEngine:
         facts = ctx["facts"]
         episodic_rows = ctx["episodic"]
         history = ctx["messages"]
-        is_owner = user_id in self.owner_ids
+        is_owner = self.is_primary_owner(user_id)
         kind = (media_kind or "").strip().lower()
         is_audio = kind in {"voice", "audio"} or media_mime.startswith("audio/")
         is_gif = kind == "gif" or media_mime == "image/gif"
@@ -1456,7 +1468,7 @@ class JishukaEngine:
         facts = ctx["facts"]
         history = ctx["messages"]
         episodic_rows = ctx["episodic"]
-        is_owner = user_id in self.owner_ids
+        is_owner = self.is_primary_owner(user_id)
         display_name = self._display_name(user, facts)
         mood = str(user.get("mood", "playful"))
         mood_label = str(MOODS.get(mood, MOODS["playful"])["label"])
@@ -1522,7 +1534,7 @@ class JishukaEngine:
         user = ctx["user"]
         facts = ctx["facts"]
         history = ctx["messages"]
-        is_owner = user_id in self.owner_ids
+        is_owner = self.is_primary_owner(user_id)
         display_name = self._display_name(user, facts)
         mood = str(user.get("mood", "warm"))
 
@@ -1604,7 +1616,7 @@ class JishukaEngine:
             "facts": facts,
             "ai_mode": self.get_ai_mode_label(),
             "db_backend": self.memory.db_backend,
-            "is_owner": user_id in self.owner_ids,
+            "is_owner": self.is_primary_owner(user_id),
         }
 
     def set_mood(self, user_id: int, mood: str, tg_name: str = "Foydalanuvchi") -> bool:
@@ -1626,6 +1638,10 @@ class JishukaEngine:
     def get_all_user_ids(self) -> list[int]:
         """Return all known user IDs for admin broadcasts."""
         return self.memory.get_all_user_ids()
+
+    def is_primary_owner(self, user_id: int) -> bool:
+        """Return True ONLY for the first/primary admin (the bot's sole owner)."""
+        return self.primary_owner_id is not None and user_id == self.primary_owner_id
 
     def is_root_owner(self, user_id: int) -> bool:
         """Return True if user_id is configured in ADMIN_IDS."""

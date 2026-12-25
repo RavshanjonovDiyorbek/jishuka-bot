@@ -9,13 +9,19 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
-def _parse_admin_ids(raw: str) -> set[int]:
-    ids: set[int] = set()
+def _parse_admin_ids_ordered(raw: str) -> tuple[int, ...]:
+    ids: list[int] = []
     for part in raw.split(","):
         cleaned = part.strip()
         if cleaned.isdigit():
-            ids.add(int(cleaned))
-    return ids
+            val = int(cleaned)
+            if val not in ids:
+                ids.append(val)
+    return tuple(ids)
+
+
+def _parse_admin_ids(raw: str) -> set[int]:
+    return set(_parse_admin_ids_ordered(raw))
 
 
 def _parse_port(raw: str) -> int | None:
@@ -68,6 +74,7 @@ class Config:
     zanslab_base_url: str = "https://zanslab.id/v1"
     zanslab_model: str = "de/deepseek-v4.1-flash"
     ai_provider: str = "auto"
+    primary_owner_id: int | None = None
 
 
 def load_config() -> Config:
@@ -78,10 +85,12 @@ def load_config() -> Config:
     for candidate in ([primary_key] if primary_key else []) + extra_keys:
         if candidate and candidate not in merged_keys:
             merged_keys.append(candidate)
+    ordered_admins = _parse_admin_ids_ordered(os.getenv("ADMIN_IDS", ""))
 
     return Config(
         bot_token=os.getenv("BOT_TOKEN", "").strip(),
-        admin_ids=_parse_admin_ids(os.getenv("ADMIN_IDS", "")),
+        admin_ids=set(ordered_admins),
+        primary_owner_id=(ordered_admins[0] if ordered_admins else None),
         db_path=os.getenv("DB_PATH", "data/jishuka.db").strip() or "data/jishuka.db",
         database_url=os.getenv("DATABASE_URL", "").strip(),
         gemini_api_key=merged_keys[0] if merged_keys else "",

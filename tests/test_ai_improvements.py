@@ -659,6 +659,40 @@ class AIImprovementsTests(unittest.TestCase):
         self.assertIn("Kadrda qiz", txt or "")
         self.assertEqual(stub_zan.generate_reply.call_args.kwargs.get("media_mime"), "image/jpeg")
 
+    def test_primary_owner_is_first_admin_only(self) -> None:
+        from config import _parse_admin_ids_ordered
+
+        ordered = _parse_admin_ids_ordered("900, 100, 200, 900")
+        self.assertEqual(ordered, (900, 100, 200))
+
+        eng = JishukaEngine(
+            os.path.join(self.tmp_dir, "multi_admin.db"),
+            owner_ids=set(ordered),
+            primary_owner_id=ordered[0],
+        )
+        try:
+            self.assertTrue(eng.is_primary_owner(900))
+            self.assertFalse(eng.is_primary_owner(100))
+            self.assertFalse(eng.is_primary_owner(200))
+            # All 3 remain admins for command access
+            self.assertTrue(eng.is_admin(900))
+            self.assertTrue(eng.is_admin(100))
+            self.assertTrue(eng.is_admin(200))
+            # Only 1st admin gets is_owner=True in profile
+            self.assertTrue(eng.get_profile(900, "Owner")["is_owner"])
+            self.assertFalse(eng.get_profile(100, "SecondAdmin")["is_owner"])
+            self.assertFalse(eng.get_profile(200, "ThirdAdmin")["is_owner"])
+
+            owner_p = build_system_prompt("Owner", "Eng yaqin", 90, "Vazmin", {}, is_owner=True)
+            other_p = build_system_prompt("Second", "Tanish", 20, "Vazmin", {}, is_owner=False)
+            self.assertIn("1-ADMIN / YAGONA EGANG", owner_p)
+            self.assertIn("gapiga kirasan", owner_p)
+            self.assertNotIn("Sirlarni oson ochma", owner_p)
+            self.assertIn("2-, 3-ADMIN", other_p)
+            self.assertIn("Sirlarni oson ochma", other_p)
+        finally:
+            eng.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -276,7 +276,7 @@ class ProactiveEngine:
                 )
                 for row in candidates:
                     uid = int(row["user_id"])
-                    if not self.engine.is_root_owner(uid):
+                    if not self.engine.is_primary_owner(uid):
                         continue
                     last_user_raw = row.get("last_user_msg_at")
                     if not last_user_raw:
