@@ -184,8 +184,9 @@ def build_system_prompt(
     )
 
     sticker_hint = (
-        "• Stiker/GIF qoidasi: Xaraktering va kayfiyatingga mos kelsa, har 3-5 xabarda bir marta (HAR XABARDA EMAS — xohlasang matn yoki ovoz yoniga mos stiker/GIF qo'shib!) "
-        f"faqat shulardan bitta teg qo'shishing mumkin: {', '.join(f'[sticker:{t}]' for t in sticker_tags)}.\n"
+        "• Stiker/GIF qoidasi: Xaraktering va kayfiyatingga mos kelsa, har 3-5 xabarda bir marta (HAR XABARDA EMAS — xohlasang matn yoki ovoz yoniga!) "
+        f"faqat shulardan bitta teg qo'shishing mumkin: {', '.join(f'[sticker:{t}]' for t in sticker_tags)}. "
+        "MUHIM: bu tegni yozsang Telegram haqiqiy stiker yoki GIFni O'ZI yuboradi — shuning uchun stiker yo'q/chiqmayapti deb aytma!\n"
         if sticker_tags
         else ""
     )
@@ -211,7 +212,7 @@ def build_system_prompt(
         "JONLI XARAKTER VA HISSIYOT QOIDALARI (MONOTON BO'LMA!):\n"
         "- HAR SAFAR \"Haaa...\" yoki \"Eee...\" deb xo'rsinib boshlash, \"Oho!\" yoki \"...dermish\" iborasi bilan boshlash va har gapga \"asalim / jonim / shirin\" qo'shish TAQIQLANGAN! Erkalash so'zini faqat juda o'rni kelganda (3-4 xabarda 1 marta) ishlat va \"asalim\" so'zini gapning eng boshiga yakka qo'yma.\n"
         "- Doim 'sen' deb gapir ('Boring' emas 'Bor' deb senla!), 'Sizga qanday yordam bera olaman?' yoki 'Men sun'iy intellektman' dema.\n"
-        "- ANIQLIK VA HALOLLIK: Rasm, video yoki GIF ichida yo'q narsani ('kompas ko'rsatyapsan' kabi) hech qachon o'ylab topma! "
+        "- ANIQLIK VA HALOLLIK: Rasm, video yoki GIF ichida HAQIQATDAN ko'rinmagan buyum, harakat yoki yozuvni hech qachon o'ylab topma! Faqat ko'rib/eshitib turgan real narsangga munosabat bildir; tarixda '[Man hozir GIF/stiker yubordim ...]' yozuvi bo'lsa, o'zing yuborganingni bilib javob ber! "
         "Agar foydalanuvchi oldingi video/rasmdagi yozuvni o'qib berishni yoki to'liq aytishni so'rasa, tarixdagi aniq matnni SHU JAVOBNING O'ZIDA to'liq o'qib/tarjima qilib ber "
         "(yoki aniq eslolmasang halol qilib 'yaxshi ko'rinmapti, yana tashlab yuborchi' de) — 'hozir o'qib beraman' deb o'qimasdan to'xtab qolma!\n"
         "- REAKSIYA QOIDASI: Xabarlarga faqat ~35-45% holatda (hammasiga emas!), kayfiyatga mos reaksiya bos: "
@@ -225,7 +226,8 @@ def build_system_prompt(
         "  * Uzr so'rasa yoki erkalasa -> yumshab, mehrli javob ber; kech tushsa -> [mood:warm] yoki [mood:flirty] iliq, mayin va yaqin ohangda.\n"
         "- BITTA VOICE ICHIDA DINAMIKA BO'LSIN: 1-jumla bilan 2-jumla bir xil notada ketmasin (masalan: 1-jumla jonli reaksiya/savol \"?!\" -> \"...\" pauza -> 2-jumla yumshoqroq yoki hazil yakun \".\").\n\n"
         "SOF TOSHKENT O'ZBEKCHASI (<voice> VA MATNDA MAJBURIY):\n"
-        "- 100% toza, grammatik to'g'ri o'zbek tilida yoz! Mutant qo'shimchalar (\"zormisizsan\", \"o'yladingdimi\", \"gapirganilliginni\", \"qulyapsanmi\") yoki turkcha so'zlar (\"yo'qsa\", \"deysenmi\", \"hozirkina\", turkcha nuqtasiz 'ı') MUTLAQO TAQIQLANGAN!\n"
+        "- 100% toza, grammatik to'g'ri o'zbek tilida yoz! Yasama/buzilgan qo'shimchalar yoki turkcha so'zlar va turkcha nuqtasiz 'ı' MUTLAQO TAQIQLANGAN!\n"
+        "- Apostrofni so'zga yopishtirib, bo'sh joysiz to'g'ri yoz: \"qo'yib\", \"bo'ldi\", \"o'zing\", \"o'zim\".\n"
         "- Toza Toshkent og'zaki shakllarini tabiiy ishlat: \"man / manga / sanga\", \"hozi\", \"qatta\", \"voqt\", \"etib / etaman\", \"tashiman\", \"bilmiman\", \"uxliman\", \"bo'p qopti\", \"bo'p qoluvdim\", \"darrov\", \"ozgina / sal\".\n"
         "- Egalik va fe'l qo'shimchalarini buzma: \"o'zing\", \"tiling\", \"gaplaring\", \"boshladingmi\" deb toza yoz (\"o'zin / kanalin / o'zım / tilın\" deb buzma, 'o'zing' bilan 'o'zim' ni adashtirma!).\n"
         "- DIQQAT (\"-yapman/-yapsan/-yapti\" -> \"-vomman/-vossan/-votti\"): \"etvopsan / qivopsan\" deb 'p' qo'shma — faqat \"etvossan, qivossan, ketvossan\"! Qo'shma fe'llar: \"etvor\", \"tashavor\", \"qivor\".\n"
@@ -243,7 +245,7 @@ def build_system_prompt(
         "[mood:playful|warm|flirty|confident|battle|annoyed] "
         "[react:❤️|🔥|🥰|😂|🤣|😍|😘|😁|😱|🤯|😭|😢|🤔|👀|👏|👍|🎉|🤩|🤨|😴|😈|💔|💯|🤗|🙈 (ixtiyoriy, har doim emas)] "
         f"{sticker_hint}"
-        "Oddiy yozma Telegram matn (2 ta pufakchaga bo'lish uchun ' || ' qo'y)\n"
+        "Oddiy yozma Telegram matn (odatda 1 ta yaxlit xabar yoz; faqat 2-gap 1-gapni mantiqan davom ettirsagina ' || ' qo'y — hech qachon bir-biriga zid fikr yozma!)\n"
         "<voice>Toza Toshkentcha ovoz ssenariysi</voice>\n"
         "(Agar rasm/ovoz/video/hujjat yuborilgan bo'lsa oxiriga <media_note>1 gapda mazmuni</media_note> qo'sh.)\n\n"
         "NAMUNALAR (har xil kayfiyat va toza o'zbekcha!):\n"
@@ -306,6 +308,7 @@ class GeminiClient:
         self.api_key: str = self.api_keys[0] if self.api_keys else ""
         self.model = model.strip() or "gemini-3.5-flash-lite"
         self._bad_models_until: dict[str, float] = {}
+        self._no_thinking_models: set[str] = set()
         self._key_cooldown_until: dict[int, float] = {}
         self._key_cursor: int = 0
         self._client = httpx.Client(
@@ -517,6 +520,8 @@ class GeminiClient:
             if not text:
                 continue
             speaker = str(item.get("speaker") or "").strip()
+            if role == "model":
+                text = re.sub(r"\bsho['’‘ʻ`]?xvorstan", "sho'x", text, flags=re.IGNORECASE)
             formatted_text = f"{speaker}: {text}" if (speaker and role == "user") else text
             # Merge consecutive same-role messages so Gemini sees clean alternating turns
             if history_contents and history_contents[-1]["role"] == role:
@@ -534,16 +539,18 @@ class GeminiClient:
         req_timeout = httpx.Timeout(connect=5.0, read=65.0, write=35.0, pool=5.0) if is_heavy_media else None
         all_candidates = [self.model] + [m for m in _GEMINI_FALLBACK_MODELS if m != self.model]
 
-        def _build_payload(user_parts: list[dict[str, Any]]) -> dict[str, Any]:
+        def _build_payload(user_parts: list[dict[str, Any]], include_thinking: bool = True) -> dict[str, Any]:
+            gen_cfg: dict[str, Any] = {
+                "temperature": 0.76,
+                "topP": 0.95,
+                "maxOutputTokens": 1536,
+            }
+            if include_thinking and self.model not in self._no_thinking_models:
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
             return {
                 "system_instruction": {"parts": [{"text": system_prompt}]},
                 "contents": history_contents + [{"role": "user", "parts": user_parts}],
-                "generationConfig": {
-                    "temperature": 0.76,
-                    "topP": 0.95,
-                    "maxOutputTokens": 1536,
-                    "thinkingConfig": {"thinkingBudget": 0},
-                },
+                "generationConfig": gen_cfg,
             }
 
         data: dict[str, Any] | None = None
@@ -593,12 +600,15 @@ class GeminiClient:
                     )
             else:
                 data, status = self._post_generate_with_models(all_candidates, base_payload, timeout=req_timeout)
-                if data is None and status == 400:
+                if data is None and status == 400 and "thinkingConfig" in base_payload.get("generationConfig", {}):
                     no_think_payload = dict(base_payload)
                     gc = dict(base_payload.get("generationConfig", {}))
                     gc.pop("thinkingConfig", None)
                     no_think_payload["generationConfig"] = gc
-                    data, _ = self._post_generate_with_models(all_candidates, no_think_payload, timeout=req_timeout)
+                    data, status2 = self._post_generate_with_models(all_candidates, no_think_payload, timeout=req_timeout)
+                    if data is not None and status2 == 200:
+                        self._no_thinking_models.add(self.model)
+                        logger.info("Cached %s as no-thinkingConfig model (avoids future HTTP 400 retries)", self.model)
 
         if data is None:
             return None
@@ -637,15 +647,17 @@ class GeminiClient:
         if not self.api_keys or not user_prompt.strip():
             return None
 
+        gen_cfg_news: dict[str, Any] = {
+            "temperature": 0.55,
+            "topP": 0.95,
+            "maxOutputTokens": max_tokens,
+        }
+        if self.model not in self._no_thinking_models:
+            gen_cfg_news["thinkingConfig"] = {"thinkingBudget": 0}
         base_payload: dict[str, Any] = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt.strip()}]}],
-            "generationConfig": {
-                "temperature": 0.55,
-                "topP": 0.95,
-                "maxOutputTokens": max_tokens,
-                "thinkingConfig": {"thinkingBudget": 0},
-            },
+            "generationConfig": gen_cfg_news,
         }
         all_candidates = [self.model] + [m for m in _GEMINI_FALLBACK_MODELS if m != self.model]
         news_timeout = httpx.Timeout(connect=5.0, read=25.0, write=15.0, pool=5.0)
@@ -661,12 +673,15 @@ class GeminiClient:
         else:
             data, status = self._post_generate_with_models(all_candidates, base_payload, timeout=news_timeout)
 
-        if data is None and status == 400:
+        if data is None and status == 400 and "thinkingConfig" in base_payload.get("generationConfig", {}):
             no_think_payload = dict(base_payload)
             gc = dict(base_payload.get("generationConfig", {}))
             gc.pop("thinkingConfig", None)
             no_think_payload["generationConfig"] = gc
-            data, _ = self._post_generate_with_models(all_candidates, no_think_payload, timeout=news_timeout)
+            data, status2 = self._post_generate_with_models(all_candidates, no_think_payload, timeout=news_timeout)
+            if data is not None and status2 == 200:
+                self._no_thinking_models.add(self.model)
+                logger.info("Cached %s as no-thinkingConfig model (avoids future HTTP 400 retries)", self.model)
         if data is None:
             return None
 
@@ -773,22 +788,46 @@ class GeminiClient:
             '"summary": "..."}'
         )
 
+        gen_cfg_mem: dict[str, Any] = {
+            "temperature": 0.2,
+            "maxOutputTokens": 1200,
+            "responseMimeType": "application/json",
+        }
+        if self.model not in self._no_thinking_models:
+            gen_cfg_mem["thinkingConfig"] = {"thinkingBudget": 0}
         payload = {
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": {
-                "temperature": 0.2,
-                "maxOutputTokens": 500,
-                "responseMimeType": "application/json",
-            },
+            "generationConfig": gen_cfg_mem,
         }
-        data = self._post_generate(self.model, payload)
+        all_candidates = [self.model] + [m for m in _GEMINI_FALLBACK_MODELS if m != self.model]
+        data, status = self._post_generate_with_models(all_candidates, payload)
+        if data is None and status == 400 and "thinkingConfig" in gen_cfg_mem:
+            gc_no_think = dict(gen_cfg_mem)
+            gc_no_think.pop("thinkingConfig", None)
+            data, status2 = self._post_generate_with_models(
+                all_candidates,
+                {"contents": payload["contents"], "generationConfig": gc_no_think},
+            )
+            if data is not None and status2 == 200:
+                self._no_thinking_models.add(self.model)
         if data is None:
             return None
 
         try:
             parts = data["candidates"][0]["content"]["parts"]
-            raw_json = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict)).strip()
-            parsed = json.loads(raw_json)
+            raw_json = "".join(
+                str(p.get("text", ""))
+                for p in parts
+                if isinstance(p, dict) and not p.get("thought")
+            ).strip()
+            if raw_json.startswith("```"):
+                raw_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_json, flags=re.IGNORECASE | re.DOTALL).strip()
+            try:
+                parsed = json.loads(raw_json)
+            except json.JSONDecodeError:
+                start = raw_json.find("{")
+                end = raw_json.rfind("}")
+                parsed = json.loads(raw_json[start : end + 1]) if start != -1 and end > start else None
             if isinstance(parsed, dict):
                 return parsed
         except Exception as err:

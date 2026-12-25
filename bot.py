@@ -520,7 +520,7 @@ async def main() -> None:
     debounce_tasks: dict[tuple[int, int], asyncio.Task[Any]] = {}
     pending_sticker_tag: dict[int, str] = {}
     last_reaction_by_chat: dict[int, str] = {}
-    last_sticker_sent_by_chat: dict[int, bool] = {}
+    sticker_cooldown_by_chat: dict[int, int] = {}
     last_voice_sent_by_chat: dict[int, bool] = {}
     recent_bot_active_threads: dict[tuple[int, int], float] = {}
     _ACTIVE_THREAD_TTL = 300.0
@@ -705,12 +705,15 @@ async def main() -> None:
             await _send_text_bubbles(message, result, is_group)
 
         last_voice_sent_by_chat[chat_id] = sent_voice_ok
+        bg_uid = eff_user_id or (message.from_user.id if message.from_user else None)
         sent_sticker_now = False
-        if result.sticker_tag and not last_sticker_sent_by_chat.get(chat_id, False):
+        st_cool = sticker_cooldown_by_chat.get(chat_id, 0)
+        if result.sticker_tag and st_cool == 0:
             sticker_item = await asyncio.to_thread(engine.get_random_sticker_item, result.sticker_tag)
             if sticker_item:
                 with suppress(Exception):
-                    if sticker_item.get("media_type") == "animation":
+                    mtype = str(sticker_item.get("media_type") or "sticker")
+                    if mtype == "animation":
                         if is_group:
                             await message.reply_animation(sticker_item["file_id"])
                         else:
@@ -721,11 +724,20 @@ async def main() -> None:
                         else:
                             await message.answer_sticker(sticker_item["file_id"])
                     sent_sticker_now = True
-        last_sticker_sent_by_chat[chat_id] = sent_sticker_now
+                    if allow_bg_memory and bg_uid:
+                        asyncio.create_task(
+                            asyncio.to_thread(
+                                engine.record_sent_sticker,
+                                bg_uid,
+                                chat_id,
+                                result.sticker_tag,
+                                mtype,
+                            )
+                        )
+        sticker_cooldown_by_chat[chat_id] = 3 if sent_sticker_now else max(0, st_cool - 1)
         _mark_bot_active(message)
 
         # Run deep memory extraction strictly AFTER reply delivery so TTS never competes for CPU/API
-        bg_uid = eff_user_id or (message.from_user.id if message.from_user else None)
         should_refresh = result.should_refresh_memory or (
             result.message_count > 0 and result.message_count % 6 == 0
         )

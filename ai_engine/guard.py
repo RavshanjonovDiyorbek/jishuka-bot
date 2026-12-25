@@ -11,7 +11,14 @@ _MORPH_FIXES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"([a-zA-Z'ʻ]{2,})vopman\b", re.IGNORECASE), r"\1vomman"),
     (re.compile(r"([a-zA-Z'ʻ]{2,})vopti\b", re.IGNORECASE), r"\1votti"),
     (re.compile(r"\bqulyapsan(mi|)\b", re.IGNORECASE), r"kulyapsan\1"),
+    (re.compile(r"\buzing\b", re.IGNORECASE), "o'zing"),
+    (re.compile(r"\buzim\b", re.IGNORECASE), "o'zim"),
+    (re.compile(r"\bsho['’‘ʻ`]?xvorstan", re.IGNORECASE), "sho'x"),
+    (re.compile(r"([A-Za-z])\s+'([A-Za-z])"), r"\1'\2"),
 )
+
+_SCOLDING_LAUGH_EMOJI_RE = re.compile(r"[🤣😂]+")
+_SCOLDING_CUES: tuple[str, ...] = ("so'kinish", "sokinish", "gapingni qara", "uyalmaysanmi")
 
 _LEAKED_CONTROL_TAG_RE = re.compile(
     r"\[(?:mood|react|sticker)\s*:[^\]]*\]"
@@ -47,6 +54,9 @@ def sanitize_uzbek_reply(text: str) -> str:
     if m_asalim and len(m_asalim.group(1).strip()) >= 10:
         rest = m_asalim.group(1).strip()
         cleaned = rest[0].upper() + rest[1:]
+    lowered = cleaned.lower()
+    if any(cue in lowered for cue in _SCOLDING_CUES):
+        cleaned = _SPACE_RE.sub(" ", _SCOLDING_LAUGH_EMOJI_RE.sub("", cleaned)).strip()
     return cleaned
 
 

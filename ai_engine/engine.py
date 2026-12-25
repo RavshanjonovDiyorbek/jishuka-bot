@@ -25,6 +25,7 @@ from ai_engine.memory import MemoryStore
 from ai_engine.nlp import TfidfIndex, analyze_sentiment, extract_facts, normalize_text
 from ai_engine.sticker_ai import (
     STICKER_TAGS,
+    STICKER_TAG_LABELS,
     classify_sticker_emoji,
     normalize_sticker_tag,
     resolve_saved_sticker_tag,
@@ -729,6 +730,8 @@ class JishukaEngine:
                 voice_script = sanitize_uzbek_reply(str(parsed["voice_script"]))
                 reaction = parsed["reaction"]
                 sticker_tag = resolve_saved_sticker_tag(parsed["sticker_tag"] or "", set(sticker_tags))
+                if final_mood == "annoyed" and reaction in {"🤣", "😂", "😁", "🥰", "😍"}:
+                    reaction = "🤨"
                 cleaned_bubbles = [
                     sanitize_uzbek_reply(b) for b in parsed["bubbles"] if sanitize_uzbek_reply(b)
                 ]
@@ -1127,6 +1130,8 @@ class JishukaEngine:
             visible_text = dedupe_opener(sanitize_uzbek_reply(str(parsed["text"])), recent_bot)
             voice_script = sanitize_uzbek_reply(str(parsed["voice_script"]))
             reaction = parsed["reaction"]
+            if final_mood == "annoyed" and reaction in {"🤣", "😂", "😁", "🥰", "😍"}:
+                reaction = "🤨"
             sticker_tag = resolve_saved_sticker_tag(parsed["sticker_tag"] or "", set(sticker_tags))
             bubbles = [sanitize_uzbek_reply(b) for b in parsed["bubbles"] if sanitize_uzbek_reply(b)]
             if bubbles:
@@ -1534,6 +1539,26 @@ class JishukaEngine:
     def delete_stickers_by_tag(self, tag: str) -> int:
         """Delete all saved stickers/GIFs for a tag and return count deleted."""
         return self.memory.delete_stickers_by_tag(tag)
+
+    def record_sent_sticker(
+        self,
+        user_id: int,
+        chat_id: int,
+        tag: str,
+        media_type: str = "sticker",
+    ) -> None:
+        """Log a sticker/GIF actually sent by Jishuka so follow-up questions stay grounded."""
+        if not user_id or not tag:
+            return
+        label = STICKER_TAG_LABELS.get(tag, tag)
+        kind = "GIF" if media_type == "animation" else "stiker"
+        self.memory.add_message(
+            user_id,
+            "bot",
+            f"[Man hozir {kind} yubordim — kayfiyat: {tag} ({label})]",
+            "bot_sticker",
+            chat_id=chat_id,
+        )
 
     def list_sticker_tags(self) -> dict[str, int]:
         """Return sticker counts per tag."""

@@ -330,6 +330,107 @@ class AIImprovementsTests(unittest.TestCase):
         passed, total = run_offline_eval()
         self.assertEqual(passed, total)
 
+    def test_live_bug_regressions(self) -> None:
+        # 1. No Pink Elephant 'kompas' example in system prompt + sticker real-send awareness
+        prompt = build_system_prompt(
+            user_name="Diyor",
+            rank="Eng yaqin inson",
+            affinity=90,
+            mood_label="Sho'x",
+            facts={},
+            is_owner=True,
+            sticker_tags=["laugh", "tease"],
+        )
+        self.assertNotIn("kompas", prompt.lower())
+        self.assertNotIn("sho'xvorstansan", prompt.lower())
+        self.assertIn("o'zi yuboradi", prompt.lower())
+        self.assertIn("apostrofni so'zga yopishtirib", prompt.lower())
+
+        # 2. guard fixes 'qo 'yib', 'uzing', echoed 'sho'xvorstansan', and removes laughing emojis on scolding replies
+        cleaned = sanitize_uzbek_reply("Gapingni qara! Uzing sho'xvorstansan-a, qo 'yib so'kinishga o'tma! 🤣")
+        self.assertIn("o'zing", cleaned.lower())
+        self.assertIn("sho'xsan-a", cleaned.lower())
+        self.assertNotIn("sho'xvorstan", cleaned.lower())
+        self.assertIn("qo'yib", cleaned)
+        self.assertNotIn("🤣", cleaned)
+
+        # 3. 'poqi yepsan' is negative sentiment
+        self.assertEqual(analyze_sentiment("poqi yepsan")[0], "negative")
+
+        # 4. record_sent_sticker persists bot-sent GIF/sticker so 'nima tashadin' stays grounded
+        self.engine.record_sent_sticker(55, 55, "laugh", media_type="animation")
+        hist = self.engine.memory.get_recent_messages(55, limit=5, chat_id=55)
+        self.assertEqual(len(hist), 1)
+        self.assertIn("GIF yubordim", hist[0]["text"])
+        self.assertEqual(hist[0]["intent"], "bot_sticker")
+
+        # 5. annoyed mood overrides laughing reaction to 🤨
+        stub = MagicMock()
+        stub.model = "gemini-3.5-flash-lite"
+        stub.generate_reply.return_value = "[mood:annoyed] [react:🤣] Gapingni qara, bunaqa dema!"
+        self.engine.gemini = stub
+        res = self.engine.reply_rich(56, "Diyor", "poqi yepsan", chat_id=56)
+        self.assertEqual(res.reaction, "🤨")
+
+        # 6. GeminiClient caches no-thinkingConfig model after HTTP 400 recovery
+        client = GeminiClient("key1", model="gemini-3.5-flash-lite")
+        sent_configs: list[dict] = []
+
+        def fake_post(url: str, **kwargs):
+            gc = kwargs["json"]["generationConfig"]
+            sent_configs.append(dict(gc))
+            if "thinkingConfig" in gc:
+                return MagicMock(status_code=400, text="INVALID_ARGUMENT", json=lambda: {})
+            return MagicMock(
+                status_code=200,
+                text="ok",
+                json=lambda: {"candidates": [{"content": {"parts": [{"text": "Salom!"}]}}]},
+            )
+
+        client._client.close()
+        client._client = MagicMock(post=MagicMock(side_effect=fake_post))
+        try:
+            self.assertEqual(client.generate_reply("sys", [], "salom"), "Salom!")
+            self.assertEqual(len(sent_configs), 2)
+            self.assertIn("gemini-3.5-flash-lite", client._no_thinking_models)
+            # Second call skips thinkingConfig right away -> only 1 HTTP call
+            self.assertEqual(client.generate_reply("sys", [], "yana salom"), "Salom!")
+            self.assertEqual(len(sent_configs), 3)
+            self.assertNotIn("thinkingConfig", sent_configs[2])
+        finally:
+            client.close()
+
+        # 7. extract_memory_delta uses >=1200 maxOutputTokens and strips fenced JSON
+        mem_client = GeminiClient("key1", model="gemini-3.5-flash-lite")
+        mem_payloads: list[dict] = []
+
+        def fake_mem_post(url: str, **kwargs):
+            mem_payloads.append(kwargs["json"])
+            return MagicMock(
+                status_code=200,
+                text="ok",
+                json=lambda: {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"text": '```json\n{"facts": {"job": "dev"}, "events": [], "inside_jokes": [], "summary": "OK"}\n```'}
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+
+        mem_client._client.close()
+        mem_client._client = MagicMock(post=MagicMock(side_effect=fake_mem_post))
+        try:
+            delta = mem_client.extract_memory_delta([{"role": "user", "text": "devman"}], {}, "")
+            self.assertEqual(delta, {"facts": {"job": "dev"}, "events": [], "inside_jokes": [], "summary": "OK"})
+            self.assertGreaterEqual(mem_payloads[0]["generationConfig"]["maxOutputTokens"], 1200)
+        finally:
+            mem_client.close()
+
 
 if __name__ == "__main__":
     unittest.main()
