@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 import os
 import random
 import sqlite3
@@ -283,6 +285,14 @@ class MemoryStore:
                     created_at TEXT NOT NULL
                 )
                 """,
+                """
+                CREATE TABLE IF NOT EXISTS message_vectors (
+                    message_id BIGINT PRIMARY KEY,
+                    user_id BIGINT NOT NULL,
+                    vector_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """,
                 # Safe migrations for pre-existing tables
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS summary TEXT",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_user_msg_at TEXT",
@@ -294,6 +304,7 @@ class MemoryStore:
                 "ALTER TABLE stickers ADD COLUMN IF NOT EXISTS media_type TEXT DEFAULT 'sticker'",
                 "CREATE INDEX IF NOT EXISTS idx_messages_user_chat_id ON messages (user_id, chat_id, id DESC)",
                 "CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders (done, remind_at)",
+                "CREATE INDEX IF NOT EXISTS idx_msg_vectors_user ON message_vectors (user_id, message_id DESC)",
             ]
             for stmt in stmts:
                 self._exec(stmt)
@@ -421,6 +432,13 @@ class MemoryStore:
                             news_enabled INTEGER DEFAULT 1,
                             created_at TEXT NOT NULL
                         );
+
+                        CREATE TABLE IF NOT EXISTS message_vectors (
+                            message_id INTEGER PRIMARY KEY,
+                            user_id INTEGER NOT NULL,
+                            vector_json TEXT NOT NULL,
+                            created_at TEXT NOT NULL
+                        );
                         """
                     )
 
@@ -449,6 +467,9 @@ class MemoryStore:
                 )
                 self._exec(
                     "CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders (done, remind_at)"
+                )
+                self._exec(
+                    "CREATE INDEX IF NOT EXISTS idx_msg_vectors_user ON message_vectors (user_id, message_id DESC)"
                 )
 
     def close(self) -> None:
@@ -553,6 +574,111 @@ class MemoryStore:
             )
         rows.reverse()
         return rows
+
+    def get_recent_messages_with_ids(
+        self,
+        user_id: int,
+        limit: int = 12,
+        chat_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return recent messages including row IDs (used for vector indexing)."""
+        if chat_id is None:
+            rows = self._fetchall(
+                "SELECT id, role, text, intent, chat_id, created_at FROM messages WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                (user_id, limit),
+            )
+        else:
+            rows = self._fetchall(
+                "SELECT id, role, text, intent, chat_id, created_at FROM messages WHERE user_id = ? AND COALESCE(chat_id, 0) = ? ORDER BY id DESC LIMIT ?",
+                (user_id, chat_id, limit),
+            )
+        rows.reverse()
+        return rows
+
+    def get_recent_group_messages(self, chat_id: int, limit: int = 12) -> list[dict[str, Any]]:
+        """Return recent group/comment messages across ALL users with speaker names."""
+        rows = self._fetchall(
+            """
+            SELECT m.user_id, m.role, m.text, m.intent, m.chat_id, m.created_at,
+                   COALESCE(u.custom_name, u.tg_name, 'Ishtirokchi') AS speaker
+            FROM messages m
+            LEFT JOIN users u ON u.user_id = m.user_id
+            WHERE COALESCE(m.chat_id, 0) = ?
+              AND COALESCE(m.intent, '') != 'gemini_unavailable'
+            ORDER BY m.id DESC
+            LIMIT ?
+            """,
+            (chat_id, max(1, min(int(limit), 30))),
+        )
+        rows.reverse()
+        return rows
+
+    def upsert_message_vector(self, user_id: int, message_id: int, vector: list[float]) -> None:
+        """Store a compact embedding vector JSON for semantic memory recall."""
+        if not vector:
+            return
+        self._exec(
+            """
+            INSERT INTO message_vectors (message_id, user_id, vector_json, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT (message_id) DO UPDATE SET vector_json = excluded.vector_json
+            """,
+            (int(message_id), int(user_id), json.dumps(vector), _utc_now()),
+        )
+
+    def get_indexed_message_ids(self, user_id: int, message_ids: list[int]) -> set[int]:
+        """Return subset of message_ids that already have stored embeddings."""
+        if not message_ids:
+            return set()
+        placeholders = ", ".join("?" for _ in message_ids)
+        rows = self._fetchall(
+            f"SELECT message_id FROM message_vectors WHERE user_id = ? AND message_id IN ({placeholders})",
+            tuple([int(user_id)] + [int(mid) for mid in message_ids]),
+        )
+        return {int(r["message_id"]) for r in rows}
+
+    def semantic_search_messages(
+        self,
+        user_id: int,
+        query_vector: list[float],
+        limit: int = 4,
+        min_score: float = 0.52,
+    ) -> list[dict[str, Any]]:
+        """Rank a user's embedded messages by cosine similarity."""
+        if not query_vector:
+            return []
+        q_norm = math.sqrt(sum(v * v for v in query_vector))
+        if q_norm <= 0.0:
+            return []
+        rows = self._fetchall(
+            """
+            SELECT m.id, m.user_id, m.chat_id, m.role, m.text, m.intent, m.created_at, mv.vector_json
+            FROM message_vectors mv
+            JOIN messages m ON m.id = mv.message_id
+            WHERE mv.user_id = ?
+            ORDER BY mv.message_id DESC
+            LIMIT 80
+            """,
+            (int(user_id),),
+        )
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for row in rows:
+            try:
+                vec = json.loads(str(row.pop("vector_json", "[]")))
+                if not isinstance(vec, list) or len(vec) != len(query_vector):
+                    continue
+                dot = sum(float(a) * float(b) for a, b in zip(query_vector, vec))
+                v_norm = math.sqrt(sum(float(b) * float(b) for b in vec))
+                if v_norm <= 0.0:
+                    continue
+                score = dot / (q_norm * v_norm)
+                if score >= min_score:
+                    row["score"] = round(score, 4)
+                    scored.append((score, row))
+            except Exception:
+                continue
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [item[1] for item in scored[: max(1, min(int(limit), 20))]]
 
     def get_turn_context(
         self,
@@ -970,7 +1096,7 @@ class MemoryStore:
         user_id: int | None = None,
         limit: int = 8,
     ) -> list[dict[str, Any]]:
-        """Full-Text Search (PostgreSQL GIN/ILIKE fallback, SQLite LIKE) across conversation history."""
+        """Hybrid search: exact FTS/ILIKE/LIKE + Uzbek light-stem fallback for agglutinative matches."""
         cleaned = query.strip()
         if not cleaned:
             return []
@@ -1002,19 +1128,62 @@ class MemoryStore:
                         "WHERE text ILIKE ? ORDER BY id DESC LIMIT ?",
                         (f"%{cleaned}%", safe_limit),
                     )
-            return rows
-
-        if user_id is not None:
-            return self._fetchall(
+        elif user_id is not None:
+            rows = self._fetchall(
                 "SELECT id, user_id, chat_id, role, text, intent, created_at FROM messages "
                 "WHERE user_id = ? AND LOWER(text) LIKE LOWER(?) ORDER BY id DESC LIMIT ?",
                 (user_id, f"%{cleaned}%", safe_limit),
             )
-        return self._fetchall(
-            "SELECT id, user_id, chat_id, role, text, intent, created_at FROM messages "
-            "WHERE LOWER(text) LIKE LOWER(?) ORDER BY id DESC LIMIT ?",
-            (f"%{cleaned}%", safe_limit),
-        )
+        else:
+            rows = self._fetchall(
+                "SELECT id, user_id, chat_id, role, text, intent, created_at FROM messages "
+                "WHERE LOWER(text) LIKE LOWER(?) ORDER BY id DESC LIMIT ?",
+                (f"%{cleaned}%", safe_limit),
+            )
+
+        if len(rows) >= safe_limit:
+            return rows
+
+        # Uzbek multi-suffix stem fallback catches agglutinative inflections (e.g. kofe <-> kofemizni, kofega)
+        from ai_engine.nlp import deep_stem_uz, tokenize
+
+        q_stems = {deep_stem_uz(tok) for tok in tokenize(cleaned) if len(tok) >= 3}
+        q_stems = {st for st in q_stems if len(st) >= 3}
+        if not q_stems:
+            return rows
+
+        seen_ids = {int(r["id"]) for r in rows}
+        if user_id is not None:
+            pool = self._fetchall(
+                "SELECT id, user_id, chat_id, role, text, intent, created_at FROM messages "
+                "WHERE user_id = ? AND COALESCE(intent, '') != 'gemini_unavailable' "
+                "ORDER BY id DESC LIMIT 250",
+                (user_id,),
+            )
+        else:
+            pool = self._fetchall(
+                "SELECT id, user_id, chat_id, role, text, intent, created_at FROM messages "
+                "WHERE COALESCE(intent, '') != 'gemini_unavailable' "
+                "ORDER BY id DESC LIMIT 250",
+            )
+
+        stem_hits: list[tuple[int, int, dict[str, Any]]] = []
+        for row in pool:
+            rid = int(row["id"])
+            if rid in seen_ids:
+                continue
+            tokens = tokenize(str(row.get("text") or ""))
+            if not tokens:
+                continue
+            doc_stems = {deep_stem_uz(t) for t in tokens if len(t) >= 3}
+            overlap = len(q_stems & doc_stems)
+            if overlap > 0:
+                stem_hits.append((overlap, rid, row))
+
+        stem_hits.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for _, _, row in stem_hits[: safe_limit - len(rows)]:
+            rows.append(row)
+        return rows
 
     def list_users_overview(self, limit: int = 30) -> list[dict[str, Any]]:
         """Return recent user profiles for the Web Admin Dashboard."""
@@ -1054,10 +1223,11 @@ class MemoryStore:
             }
 
     def reset_user(self, user_id: int) -> None:
-        """Clear a user's facts, episodic memories, shared lore, message history, and reset profile metrics."""
+        """Clear a user's facts, episodic memories, shared lore, vectors, message history, and reset profile metrics."""
         self._exec("DELETE FROM facts WHERE user_id = ?", (user_id,))
         self._exec("DELETE FROM episodic_memories WHERE user_id = ?", (user_id,))
         self._exec("DELETE FROM shared_lore WHERE user_id = ?", (user_id,))
+        self._exec("DELETE FROM message_vectors WHERE user_id = ?", (user_id,))
         self._exec("DELETE FROM messages WHERE user_id = ?", (user_id,))
         self._exec(
             """

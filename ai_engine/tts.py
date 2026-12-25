@@ -324,7 +324,6 @@ def _case_repl(replacement: str):
 
 _TASHKENT_WHOLE_SWAPS: list[tuple[re.Pattern[str], Any]] = [
     (re.compile(r"\bnima qilyapsan\b", re.IGNORECASE), _case_repl("nima qivossan")),
-    (re.compile(r"\boz\s*gina shirin so'zlarim bilan\b", re.IGNORECASE), _case_repl("hozi")),
     (re.compile(r"\bbo'lib qolibdi\b", re.IGNORECASE), _case_repl("bo'p qopti")),
     (re.compile(r"\bbo'lib qolgan edim\b", re.IGNORECASE), _case_repl("bo'p qoluvdim")),
     (re.compile(r"\baytib yuboribman\b", re.IGNORECASE), _case_repl("etvoribman")),
@@ -1449,7 +1448,12 @@ class GeminiTTS:
             .replace("G'", "Gʻ")
         )
         if len(transcript) > 240:
-            transcript = transcript[:240].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
+            head = transcript[:240]
+            best_end = max(head.rfind(". "), head.rfind("! "), head.rfind("? "))
+            if best_end >= 60:
+                transcript = head[: best_end + 1].strip()
+            else:
+                transcript = head.rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
 
         mood_dir = MOOD_PROSODY_PROFILES.get(mood, MOOD_PROSODY_PROFILES["playful"])
         extra_dyn = []

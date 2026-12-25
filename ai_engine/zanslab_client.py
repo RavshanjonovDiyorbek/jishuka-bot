@@ -169,10 +169,18 @@ class ZanslabClient:
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for item in history[-14:]:
+            if item.get("intent") == "gemini_unavailable":
+                continue
             role = "assistant" if item.get("role") == "bot" else "user"
             txt = str(item.get("text") or "").strip()
-            if txt:
-                messages.append({"role": role, "content": txt})
+            if not txt:
+                continue
+            speaker = str(item.get("speaker") or "").strip()
+            formatted = f"{speaker}: {txt}" if (speaker and role == "user") else txt
+            if len(messages) > 1 and messages[-1]["role"] == role and isinstance(messages[-1]["content"], str):
+                messages[-1]["content"] += f"\n{formatted}"
+            else:
+                messages.append({"role": role, "content": formatted})
 
         if media_bytes and media_mime and media_mime.lower().startswith("image/"):
             b64 = base64.b64encode(media_bytes).decode("ascii")
@@ -229,8 +237,10 @@ class ZanslabClient:
         system_prompt = (
             "Sen suhbatdan xotira ajratuvchi yordamchisan. Faqat TOZA JSON obyekt qaytar, boshqa matn yozma.\n"
             "Schema:\n"
-            '{"facts": {"kalit": "qiymat"}, "summary": "qisqa xulosa", '
-            '"episodic_events": [{"event": "qisqa voqea", "follow_up_at": "ISO yoki bo\'sh"}]}'
+            '{"facts": {"key": "value"}, '
+            '"events": [{"event_text": "qisqa voqea", "follow_up_at": "YYYY-MM-DDTHH:MM:SS+00:00 or null"}], '
+            '"inside_jokes": [{"trigger": "comma,keywords", "lore": "short description"}], '
+            '"summary": "2-3 gapli qisqa o\'zbekcha xulosa"}'
         )
         user_prompt = (
             f"Hozirgi UTC vaqt: {current_utc_iso}\n"

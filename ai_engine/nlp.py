@@ -83,6 +83,8 @@ _SENTIMENT_LEXICON: dict[str, set[str]] = {
         "jonim",
         "yoqasan",
         "yoqasiz",
+        "sog'indim",
+        "sogindim",
         "maftun",
         "dilbar",
         "malika",
@@ -90,15 +92,26 @@ _SENTIMENT_LEXICON: dict[str, set[str]] = {
         "romantik",
         "o'pib",
         "quchoq",
+        "севаман",
+        "жоним",
+        "асалим",
+        "гўзал",
+        "соғиндим",
+        "чиройли",
     },
     "positive": {
         "zo'r",
         "zor",
+        "zo'rku",
+        "zorku",
+        "bomba",
+        "chotki",
         "ajoyib",
         "yaxshi",
         "super",
         "klass",
         "rahmat",
+        "raxmat",
         "tashakkur",
         "qoyil",
         "barakalla",
@@ -110,10 +123,22 @@ _SENTIMENT_LEXICON: dict[str, set[str]] = {
         "muvaffaqiyat",
         "tabrik",
         "malades",
+        "molodes",
         "gap yo'q",
+        "gap yoq",
         "haha",
         "xaxa",
         "kulgi",
+        "зўр",
+        "ажойиб",
+        "яхши",
+        "раҳмат",
+        "рахмат",
+        "баракалла",
+        "хурсанд",
+        "бахтли",
+        "қойил",
+        "молодец",
     },
     "sad": {
         "xafa",
@@ -124,6 +149,10 @@ _SENTIMENT_LEXICON: dict[str, set[str]] = {
         "zerikdim",
         "zerikarli",
         "charchadim",
+        "charchab",
+        "ezildim",
+        "ko'nglim yo'q",
+        "konglim yoq",
         "yolgi'z",
         "yolg'iz",
         "yolgiz",
@@ -131,9 +160,16 @@ _SENTIMENT_LEXICON: dict[str, set[str]] = {
         "ogir",
         "afsus",
         "tushkun",
-        "yomon",
         "siqildim",
         "alam",
+        "хафа",
+        "чарчадим",
+        "сиқилдим",
+        "зерикдим",
+        "ёлғиз",
+        "ғамгин",
+        "тушкун",
+        "афсус",
     },
     "negative": {
         "ahmoq",
@@ -151,8 +187,32 @@ _SENTIMENT_LEXICON: dict[str, set[str]] = {
         "nafrat",
         "yolg'on",
         "yolg'onchi",
+        "asab",
+        "jonga tegdi",
+        "ахмоқ",
+        "аҳмоқ",
+        "жинни",
+        "ёмон",
+        "безор",
+        "йўқол",
+        "тентак",
+        "нафрат",
+        "ёлғон",
+        "асаб",
     },
 }
+
+_NEGATED_POSITIVE_RE = re.compile(
+    r"\b(?:yaxshi|zo'r|zor|chiroyli|ajoyib|xursand|baxtli|яхши|зўр|чиройли|хурсанд)\s+(?:emas|emasman|emassan|эмас|эмасман|эмассан)\b"
+    r"|\b(?:yoqmaydi|yoqmadi|yoqmayapti|ёқмайди|ёқмади|ёқмаяпти)\b",
+    re.IGNORECASE,
+)
+
+_NEGATED_NEGATIVE_OR_SAD_RE = re.compile(
+    r"\b(?:yomon|xafa|g'amgin|gamgin|charchagan|siqilgan|ёмон|хафа|чарчаган)\s+(?:emas|emasman|emassan|эмас|эмасман|эмассан)\b"
+    r"|\b(?:charchamadim|siqilmadim|xafa bo'lmadim|xafa bolmadim|чарчамадим|сиқилмадим)\b",
+    re.IGNORECASE,
+)
 
 
 def normalize_text(text: str) -> str:
@@ -170,6 +230,17 @@ def light_stem_uz(word: str) -> str:
         if stem.endswith(suffix) and len(stem) - len(suffix) >= 3:
             stem = stem[: -len(suffix)]
             break
+    return stem
+
+
+def deep_stem_uz(word: str, max_passes: int = 2) -> str:
+    """Iteratively strip up to max_passes Uzbek suffixes for agglutinative memory recall."""
+    stem = word
+    for _ in range(max_passes):
+        next_stem = light_stem_uz(stem)
+        if next_stem == stem:
+            break
+        stem = next_stem
     return stem
 
 
@@ -290,12 +361,18 @@ class TfidfIndex:
 
 
 def analyze_sentiment(text: str) -> tuple[str, float]:
-    """Classify Uzbek text sentiment into flirty, positive, sad, negative, or neutral."""
+    """Classify Uzbek text sentiment (Latin/Cyrillic, slang, negation-aware)."""
     norm = normalize_text(text)
     if not norm:
         return "neutral", 0.0
 
-    words = set(tokenize(norm))
+    neg_pos_hits = len(_NEGATED_POSITIVE_RE.findall(norm))
+    neg_neg_hits = len(_NEGATED_NEGATIVE_OR_SAD_RE.findall(norm))
+    # Remove negated phrases before counting raw positive/sad/negative lexicon hits
+    stripped = _NEGATED_NEGATIVE_OR_SAD_RE.sub(" ", norm)
+    stripped = _NEGATED_POSITIVE_RE.sub(" ", stripped)
+
+    words = set(tokenize(stripped))
     stems = {light_stem_uz(w) for w in words}
     vocab = words | stems
 
@@ -304,11 +381,16 @@ def analyze_sentiment(text: str) -> tuple[str, float]:
         hits = 0
         for kw in lexicon:
             if " " in kw:
-                if kw in norm:
+                if kw in stripped:
                     hits += 1
             elif kw in vocab:
                 hits += 1
         scores[category] = hits
+
+    if neg_pos_hits:
+        scores["negative"] += neg_pos_hits
+    if neg_neg_hits and scores["negative"] == 0 and scores["sad"] == 0 and scores["positive"] == 0:
+        return "neutral", 0.3
 
     # Prioritize explicit emotional signals cleanly
     best_cat = "neutral"
@@ -326,27 +408,27 @@ def analyze_sentiment(text: str) -> tuple[str, float]:
 
 
 _RE_NAME_EXPLICIT = re.compile(
-    r"(?:mening\s+ismim|ismim)\s+([a-zA-Zа-яА-Яo'g'O'G'ʻʼ`\-]{2,20})\b",
+    r"(?:mening\s+ismim|mani\s+ismim|ismim|менинг\s+исмим|мани\s+исмим|исмим)\s+([a-zA-Zа-яА-ЯёЁўқғҳЎҚҒҲo'g'O'G'ʻʼ`\-]{2,20})\b",
     re.IGNORECASE,
 )
 _RE_NAME_CALL = re.compile(
-    r"meni\s+([a-zA-Zа-яА-Яo'g'O'G'ʻʼ`\-]{2,20})\s+deb\s+chaqir",
+    r"(?:meni|мани|мени)\s+([a-zA-Zа-яА-ЯёЁўқғҳЎҚҒҲo'g'O'G'ʻʼ`\-]{2,20})\s+(?:deb|деб)\s+(?:chaqir|чақир)",
     re.IGNORECASE,
 )
 _RE_NAME_MEN_MAN = re.compile(
-    r"\bmen\s+([a-zA-Zа-яА-Я'ʻʼ`\-]{2,20})man\b",
+    r"\b(?:men|man|мен|ман)\s+([a-zA-Zа-яА-ЯёЁўқғҳЎҚҒҲ'ʻʼ`\-]{2,20})(?:man|ман)\b",
     re.IGNORECASE,
 )
 _RE_AGE = re.compile(
-    r"(?:yoshim\s+(\d{1,2})\b|\b(\d{1,2})\s+yoshdaman\b)",
+    r"(?:(?:yoshim|ёшим)\s+(\d{1,2})\b|\b(\d{1,2})\s+(?:yoshdaman|ёшдаман)\b)",
     re.IGNORECASE,
 )
 _RE_FAV_LOVE = re.compile(
-    r"\bmen\s+([a-zA-Z0-9'\-\s]{2,30}?)(?:ni|ning)\s+(?:juda\s+)?yaxshi\s+ko'raman\b",
+    r"\b(?:men|man|мен|ман)\s+([a-zA-Zа-яА-ЯёЁўқғҳЎҚҒҲ0-9'\-\s]{2,30}?)(?:ni|ning|ни|нинг)\s+(?:juda\s+|жуда\s+)?(?:yaxshi\s+ko'raman|яхши\s+кўраман)\b",
     re.IGNORECASE,
 )
 _RE_FAV_LIKE = re.compile(
-    r"\b([a-zA-Z0-9'\-\s]{2,30}?)\s+menga\s+(?:juda\s+)?yoqadi\b",
+    r"\b([a-zA-Zа-яА-ЯёЁўқғҳЎҚҒҲ0-9'\-\s]{2,30}?)\s+(?:menga|manga|менга|манга)\s+(?:juda\s+|жуда\s+)?(?:yoqadi|ёқади)\b",
     re.IGNORECASE,
 )
 
@@ -398,7 +480,7 @@ def extract_facts(text: str) -> dict[str, str]:
     m_fav = _RE_FAV_LOVE.search(unified) or _RE_FAV_LIKE.search(unified)
     if m_fav:
         raw_fav = normalize_text(m_fav.group(1)).strip()
-        if raw_fav and raw_fav not in {"seni", "sizni", "o'zimni", "bu", "shu", "u", "o'yin"}:
+        if raw_fav and raw_fav not in {"seni", "sizni", "o'zimni", "bu", "shu", "u", "o'yin", "сени", "сизни", "ўзимни", "бу", "шу", "у"}:
             fav_val = raw_fav
     if fav_val:
         facts["favorite"] = fav_val

@@ -1,0 +1,335 @@
+"""Unit tests verifying P0/P1/P2 AI quality improvements across engine, clients, memory, guard, NLP, and news."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+import httpx
+
+from ai_engine import JishukaEngine
+from ai_engine.emotion import is_night_time
+from ai_engine.gemini_client import GeminiClient, build_system_prompt
+from ai_engine.guard import dedupe_opener, sanitize_uzbek_reply
+from ai_engine.nlp import analyze_sentiment, deep_stem_uz, extract_facts
+from ai_engine.tts import GeminiTTS, to_tashkent_spoken
+from ai_engine.web_tools import _parse_rss_items, filter_fresh_headlines, headline_dedup_key, needs_web_search
+from ai_engine.zanslab_client import ZanslabClient
+from tests.eval_persona import run_offline_eval
+
+
+class AIImprovementsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.mkdtemp(prefix="jishuka_ai_imp_")
+        self.db_path = os.path.join(self.tmp_dir, "test.db")
+        self.engine = JishukaEngine(self.db_path, owner_ids={8822727448}, timezone="Asia/Tashkent")
+
+    def tearDown(self) -> None:
+        self.engine.close()
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def test_zanslab_memory_schema_and_engine_compat(self) -> None:
+        client = ZanslabClient("sk-test")
+        captured_prompts: list[str] = []
+
+        def fake_post(messages, **kwargs):
+            captured_prompts.append(messages[0]["content"])
+            return json.dumps(
+                {
+                    "facts": {"job": "dasturchi"},
+                    "events": [{"event_text": "Ertaga intervyu", "follow_up_at": None}],
+                    "inside_jokes": [{"trigger": "lagmon,kofe", "lore": "Kofe o'rniga lag'mon buyurtma qilgan"}],
+                    "summary": "Suhbat iliq o'tdi.",
+                }
+            )
+
+        try:
+            with patch.object(client, "_post_chat_completions", side_effect=fake_post):
+                delta = client.extract_memory_delta(
+                    [{"role": "user", "text": "Ertaga intervyum bor"}], {}, ""
+                )
+            self.assertIsNotNone(delta)
+            assert delta is not None
+            self.assertIn("events", delta)
+            self.assertIn("inside_jokes", delta)
+            self.assertIn('"events"', captured_prompts[0])
+            self.assertIn('"inside_jokes"', captured_prompts[0])
+        finally:
+            client.close()
+
+        # Engine must accept both canonical 'events' and legacy 'episodic_events'
+        stub = MagicMock()
+        stub.model = "mock"
+        stub.embed_text.return_value = None
+        stub.extract_memory_delta.return_value = {
+            "facts": {"city": "Toshkent"},
+            "episodic_events": [{"event": "Shanba kuni futbol", "follow_up_at": None}],
+            "inside_jokes": [{"trigger": "choy,osh", "lore": "Choyni unutib qo'ydi"}],
+            "summary": "Qisqa xulosa",
+        }
+        self.engine.gemini = stub
+        self.engine.memory.add_message(1, "user", "Shanba kuni futbolga boraman", "gemini", chat_id=1)
+        self.engine.refresh_memory_background(1, chat_id=1)
+        overview = self.engine.get_memories_overview(1)
+        self.assertEqual(overview["facts"].get("city"), "Toshkent")
+        self.assertEqual(overview["summary"], "Qisqa xulosa")
+        self.assertTrue(any("futbol" in e["event_text"] for e in overview["episodic"]))
+        self.assertEqual(len(self.engine.memory.get_relevant_lore(1, "bugun choy ichamizmi")), 1)
+
+    def test_search_keywords_precision_and_no_cooldown_wipe(self) -> None:
+        self.assertFalse(needs_web_search("Bugun kayfiyatim juda zo'r!"))
+        self.assertFalse(needs_web_search("Kecha kech uxlab qoldim"))
+        self.assertTrue(needs_web_search("Bugun Toshkentda ob-havo qanday?"))
+        self.assertTrue(needs_web_search("Dollar kursi necha pul?"))
+        self.assertTrue(needs_web_search("Internetdan yangi telefon narxini qidir"))
+
+        client = GeminiClient(["key1", "key2"], model="gemini-3.5-flash-lite")
+        mock_http = MagicMock()
+        call_count = {"n": 0}
+
+        def fake_post(url: str, **kwargs):
+            call_count["n"] += 1
+            payload = kwargs.get("json") or {}
+            if payload.get("tools"):
+                return MagicMock(status_code=429, text="quota exceeded", json=lambda: {})
+            return MagicMock(
+                status_code=200,
+                text="ok",
+                json=lambda: {"candidates": [{"content": {"parts": [{"text": "Salom!"}]}}]},
+            )
+
+        mock_http.post.side_effect = fake_post
+        client._client.close()
+        client._client = mock_http
+        try:
+            reply = client.generate_reply("sys", [], "ob-havo qanday?", use_google_search=True)
+            self.assertEqual(reply, "Salom!")
+            # Both keys hit 429 during grounded call; cooldowns must NOT be wiped
+            self.assertEqual(client.key_pool_stats()["healthy"], 0)
+        finally:
+            client.close()
+
+    def test_tts_buggy_swap_removed_and_sentence_truncation(self) -> None:
+        spoken = to_tashkent_spoken("ozgina shirin so'zlarim bilan kayfiyatingni ko'taraman")
+        self.assertIn("shirin so'zlarim", spoken.lower())
+        self.assertNotEqual(spoken.strip().lower(), "hozi kayfiyatingni ko'taraman")
+
+        gtts = GeminiTTS("fake-key", "Aoede")
+        try:
+            long_text = (
+                "Rostanmi, bugun judayam chiroyli kun bo'ldi-ku a! "
+                "Man ertalabdan beri kofe ichib, musiqa eshitib, hamma ishlani bitirib qo'ydim. "
+                + "Bu juda uzun davom etadigan qo'shimcha jumla bo'lib, ovoz limiti ichiga sig'masligi kerak va oxiri kesilishi shart. " * 2
+            )
+            prompt = gtts._prepare_prompt(long_text, "playful", is_owner=True)
+            transcript_part = prompt.split("#### TRANSCRIPT\n", 1)[1].strip()
+            self.assertLessEqual(len(transcript_part), 240)
+            self.assertTrue(transcript_part.endswith((".", "!", "?")))
+            self.assertFalse(transcript_part.endswith("..."))
+        finally:
+            gtts.close()
+
+    def test_history_skips_gemini_unavailable_and_formats_group_speaker(self) -> None:
+        client = GeminiClient("key1", model="gemini-3.5-flash-lite")
+        captured: dict = {}
+
+        def fake_post(url: str, **kwargs):
+            captured["contents"] = kwargs["json"]["contents"]
+            return MagicMock(
+                status_code=200,
+                text="ok",
+                json=lambda: {"candidates": [{"content": {"parts": [{"text": "Salom!"}]}}]},
+            )
+
+        client._client.close()
+        client._client = MagicMock(post=MagicMock(side_effect=fake_post))
+        try:
+            history = [
+                {"role": "user", "text": "Birinchi xabar", "intent": "gemini", "speaker": "Ali"},
+                {"role": "user", "text": "Xatoga tushgan xabar", "intent": "gemini_unavailable", "speaker": "Ali"},
+                {"role": "bot", "text": "Salom Ali!", "intent": "gemini"},
+                {"role": "user", "text": "Ikkinchi xabar", "intent": "gemini", "speaker": "Vali"},
+            ]
+            client.generate_reply("sys", history, "Nima gap?")
+            contents = captured["contents"]
+            joined = json.dumps(contents, ensure_ascii=False)
+            self.assertNotIn("Xatoga tushgan xabar", joined)
+            self.assertIn("Ali: Birinchi xabar", joined)
+            self.assertIn("Vali: Ikkinchi xabar", joined)
+        finally:
+            client.close()
+
+    def test_reply_media_rich_parity_and_caption_sentiment(self) -> None:
+        self.engine.memory.add_shared_lore(10, "mushuk", "Kofeni mushuk to'kkan edi")
+        self.engine.memory.add_message(10, "user", "Oldin mushukim bilan parkda yuruvdim", "gemini", chat_id=10)
+        self.engine.memory.add_message(10, "bot", "Voy, qanaqa shirin!", "gemini", chat_id=10)
+
+        captured_sys: list[str] = []
+        stub = MagicMock()
+        stub.model = "gemini-3.5-flash-lite"
+
+        def fake_gen(sys_p, history, user_t, **kwargs):
+            captured_sys.append(sys_p)
+            return "[mood:annoyed] Voy, nimaga asab bo'lding?"
+
+        stub.generate_reply.side_effect = fake_gen
+        self.engine.gemini = stub
+
+        before = self.engine.memory.get_or_create_user(10, "Tester")
+        old_val = float(before.get("valence") if before.get("valence") is not None else 0.3)
+
+        res = self.engine.reply_media_rich(
+            10,
+            "Tester",
+            b"img",
+            "image/jpeg",
+            caption="Bu mushuk juda yomon, eslaysanmi oldin parkda?",
+            chat_id=10,
+            reply_context="Jishuka: Bugun qanday o'tdi?",
+        )
+        # Opener "Voy," matches previous bot reply "Voy, qanaqa shirin!" -> deduped
+        self.assertFalse(res.text.startswith("Voy,"))
+        self.assertIn("Kofeni mushuk to'kkan edi", captured_sys[0])
+        self.assertIn("parkda yuruvdim", captured_sys[0])
+        self.assertIn("Bugun qanday o'tdi?", captured_sys[0])
+        self.assertIn("Asia/Tashkent", captured_sys[0])
+        # Negative caption must lower valence (not hardcode positive!)
+        after = self.engine.memory.get_or_create_user(10, "Tester")
+        self.assertLess(float(after["valence"]), old_val)
+
+    def test_voice_anti_streak_night_and_code_guard(self) -> None:
+        self.assertFalse(
+            self.engine.should_send_voice("```python\nprint(1)\n```" + " x" * 20, "warm", False, "auto")
+        )
+        with patch("ai_engine.engine.random.random", return_value=0.9):
+            self.assertFalse(
+                self.engine.should_send_voice(
+                    "Seni juda sog'inib ketdim-ku jonim!", "flirty", False, "auto", recent_was_voice=True
+                )
+            )
+            self.assertFalse(
+                self.engine.should_send_voice(
+                    "Seni juda sog'inib ketdim-ku jonim!", "flirty", False, "auto", is_night=True
+                )
+            )
+        from datetime import datetime, timezone
+
+        night = datetime(2026, 12, 25, 20, 30, tzinfo=timezone.utc)  # 01:30 Tashkent
+        day = datetime(2026, 12, 25, 9, 30, tzinfo=timezone.utc)  # 14:30 Tashkent
+        self.assertTrue(is_night_time("Asia/Tashkent", night))
+        self.assertFalse(is_night_time("Asia/Tashkent", day))
+
+    def test_guard_and_nlp_improvements(self) -> None:
+        cleaned = sanitize_uzbek_reply("Asalim, nimani etvopsan? [giggles] Nega qulyapsanmi? O'zım yaxshıman.")
+        self.assertFalse(cleaned.lower().startswith("asalim"))
+        self.assertIn("etvossan", cleaned)
+        self.assertIn("kulyapsanmi", cleaned)
+        self.assertNotIn("ı", cleaned)
+        self.assertNotIn("[giggles]", cleaned)
+
+        self.assertEqual(
+            dedupe_opener("Albatta, manimcha ham shunaqa zo'r fikr!", ["Albatta, tayyorman!"]),
+            "Manimcha ham shunaqa zo'r fikr!",
+        )
+
+        # Negation + Cyrillic + slang sentiment
+        self.assertEqual(analyze_sentiment("Yaxshi emas, menga yoqmayapti")[0], "negative")
+        self.assertEqual(analyze_sentiment("Xafa emasman va charchamadim")[0], "neutral")
+        self.assertEqual(analyze_sentiment("Sen yomon emassan")[0], "neutral")
+        self.assertEqual(analyze_sentiment("Жоним, сени соғиндим")[0], "flirty")
+        self.assertEqual(analyze_sentiment("Bomba chiqibdi, gap yo'q!")[0], "positive")
+        self.assertEqual(extract_facts("Менинг исмим Диёр, ёшим 21"), {"name": "Диёр", "age": "21"})
+        self.assertEqual(deep_stem_uz("kofemizni"), "kofe")
+
+    def test_group_history_stemmed_search_semantic_recall_and_urgent_refresh(self) -> None:
+        self.engine.memory.get_or_create_user(1, "Ali")
+        self.engine.memory.get_or_create_user(2, "Vali")
+        self.engine.memory.add_message(1, "user", "Salom hamma", "gemini", chat_id=-10055)
+        self.engine.memory.add_message(2, "user", "Bugun kofemizni birga ichamizmi?", "gemini", chat_id=-10055)
+
+        group_hist = self.engine.memory.get_recent_group_messages(-10055, limit=10)
+        self.assertEqual(len(group_hist), 2)
+        self.assertEqual(group_hist[0]["speaker"], "Ali")
+        self.assertEqual(group_hist[1]["speaker"], "Vali")
+
+        # Agglutinative Uzbek stem recall: 'kofe' matches 'kofemizni'
+        hits = self.engine.search_memory("kofe", user_id=2, limit=5)
+        self.assertEqual(len(hits), 1)
+        self.assertIn("kofemizni", hits[0]["text"])
+
+        # Semantic embedding recall
+        rows = self.engine.memory.get_recent_messages_with_ids(2, limit=5, chat_id=-10055)
+        mid = int(rows[-1]["id"])
+        self.engine.memory.upsert_message_vector(2, mid, [0.9, 0.1, 0.0])
+        sem = self.engine.memory.semantic_search_messages(2, [0.88, 0.12, 0.0], limit=3)
+        self.assertEqual(len(sem), 1)
+        self.assertEqual(int(sem[0]["id"]), mid)
+
+        # reset_user clears vectors too
+        self.engine.reset(2)
+        self.assertEqual(self.engine.memory.semantic_search_messages(2, [0.9, 0.1, 0.0], limit=3), [])
+
+        # Urgent memory refresh triggers before message_count % 6
+        self.assertTrue(self.engine.needs_memory_refresh("Ertaga imtihonim bor", 1))
+        self.assertFalse(self.engine.needs_memory_refresh("Hahaha zo'r ekan", 1))
+        self.assertTrue(self.engine.needs_memory_refresh("odd", 6))
+
+    def test_rss_snippet_and_news_dedup_commit(self) -> None:
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>Google Gemini 4 Preview</title>
+            <description><![CDATA[<p>Faster <b>multimodal</b> reasoning and long context updates.</p>]]></description>
+            <pubDate>Fri, 25 Dec 2026 10:00:00 GMT</pubDate>
+            <source>Google Blog</source>
+            <link>https://blog.google/gemini-4</link>
+          </item>
+        </channel></rss>"""
+        parsed = _parse_rss_items(xml, "Google & Antigravity")
+        self.assertEqual(len(parsed), 1)
+        self.assertIn("multimodal", parsed[0]["snippet"])
+        self.assertNotIn("<p>", parsed[0]["snippet"])
+
+        fresh = filter_fresh_headlines(parsed, {headline_dedup_key(parsed[0])})
+        self.assertEqual(fresh, [])
+
+        stub = MagicMock()
+        stub.generate_grounded_text.return_value = "🚀 Test digest"
+        self.engine.gemini = stub
+
+        second = [
+            {
+                "section": "Global AI",
+                "title": "New Open Source Agent Framework",
+                "snippet": "Lightweight Python orchestration.",
+                "pub_date": "Fri, 25 Dec 2026",
+                "source": "AI News",
+                "link": "https://example.com/agent",
+            }
+        ]
+        with patch("ai_engine.engine.fetch_daily_ai_news_headlines", return_value=parsed):
+            self.engine.generate_daily_ai_news("2026-12-25")
+            # Not committed yet until Telegram send succeeds
+            self.assertEqual(self.engine.get_setting("recent_ai_news_keys", ""), "")
+            self.engine.commit_last_news_keys("2026-12-25")
+            self.assertIn("google gemini 4 preview", self.engine.get_setting("recent_ai_news_keys", ""))
+
+        with patch("ai_engine.engine.fetch_daily_ai_news_headlines", return_value=parsed + second):
+            # Next day, previously posted headline is filtered out and only fresh item goes into prompt
+            self.engine.generate_daily_ai_news("2026-12-26")
+            _, user_prompt = stub.generate_grounded_text.call_args.args[:2]
+            self.assertNotIn("Google Gemini 4 Preview", user_prompt)
+            self.assertIn("New Open Source Agent Framework", user_prompt)
+            self.assertIn("Lightweight Python orchestration.", user_prompt)
+
+    def test_offline_persona_eval_passes(self) -> None:
+        passed, total = run_offline_eval()
+        self.assertEqual(passed, total)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -152,6 +152,8 @@ def build_system_prompt(
     sticker_tags: list[str] | None = None,
     recalled_messages: list[str] | None = None,
     web_context: str = "",
+    current_time_str: str = "",
+    reply_context: str = "",
 ) -> str:
     """Build a natural, casual Toshkent Uzbek persona prompt with 3-layer memory, FTS recall & Dual-Script."""
     facts_text = ", ".join(f"{k}: {v}" for k, v in facts.items()) if facts else "hali ma'lumot yo'q"
@@ -194,6 +196,12 @@ def build_system_prompt(
         recall_block = f"\nARXIVDAN TOPILGAN OLDINGI GAPLAR (xotira):\n{recall_lines}\n"
 
     web_block = f"\nTASHQI HAVOLA / SAHIFA MAZMUNI:\n{web_context.strip()}\n" if web_context.strip() else ""
+    reply_block = (
+        f"\nJAVOB BERILAYOTGAN XABAR (foydalanuvchi aynan shunga reply qilyapti):\n{reply_context.strip()}\n"
+        if reply_context.strip()
+        else ""
+    )
+    time_line = f"- Hozirgi mahalliy vaqt: {current_time_str.strip()}\n" if current_time_str.strip() else ""
 
     return (
         "Sen Jishukasan — 21 yoshli Toshkentda yashaydigan oddiy, tirik, aqlli, xarakterli va quvnoq qizsan. "
@@ -221,7 +229,7 @@ def build_system_prompt(
         "- Toza Toshkent og'zaki shakllarini tabiiy ishlat: \"man / manga / sanga\", \"hozi\", \"qatta\", \"voqt\", \"etib / etaman\", \"tashiman\", \"bilmiman\", \"uxliman\", \"bo'p qopti\", \"bo'p qoluvdim\", \"darrov\", \"ozgina / sal\".\n"
         "- Egalik va fe'l qo'shimchalarini buzma: \"o'zing\", \"tiling\", \"gaplaring\", \"boshladingmi\" deb toza yoz (\"o'zin / kanalin / o'zım / tilın\" deb buzma, 'o'zing' bilan 'o'zim' ni adashtirma!).\n"
         "- DIQQAT (\"-yapman/-yapsan/-yapti\" -> \"-vomman/-vossan/-votti\"): \"etvopsan / qivopsan\" deb 'p' qo'shma — faqat \"etvossan, qivossan, ketvossan\"! Qo'shma fe'llar: \"etvor\", \"tashavor\", \"qivor\".\n"
-        "- <voice> ichida [giggles], [sighs], [whispers] kabi inglizcha teglar, markdown, emoji, xom URL va har safar takrorlanuvchi 'Albatta!' / 'Tushunarli!' ISHLATMA. Tabiiy nafas pauzasi uchun diktor nuqtalari o'rniga ' — ' va '...' ishlat; 1-2 ta TO'LIQ, ma'nosi tugallangan jonli gap yoz (chala \"-ib / -yuborib\" bilan tugatma!).\n"
+        "- <voice> ichida [giggles], [sighs], [whispers] kabi inglizcha teglar, markdown, emoji, xom URL va har safar takrorlanuvchi 'Albatta!' / 'Tushunarli!' ISHLATMA. Tabiiy nafas pauzasi uchun diktor nuqtalari o'rniga ' — ' va '...' ishlat; 1-2 ta TO'LIQ, ma'nosi tugallangan jonli gap yoz (<= 220 belgi, chala \"-ib / -yuborib\" bilan tugatma!).\n"
         "- ESLATMA QOIDASI: Foydalanuvchi aniq vaqtda eslatishni so'rasa (\"20 daqiqadan keyin eslat\", \"ertaga 07:30 da uyg'ot\"), javob oxiriga <remind at=\"+20m\">qisqa eslatma matni</remind> (yoki \"HH:MM\" / \"YYYY-MM-DDTHH:MM\") qo'sh.\n\n"
         "XOTIRA VA HISSIY HOLAT:\n"
         f"- Faktlar ({user_name}): {facts_text}\n"
@@ -229,7 +237,8 @@ def build_system_prompt(
         f"- Faol voqealar / rejalar: {episodic_text}\n"
         f"- O'zaro ichki hazillar (o'rni kelsa tabiiy eslat): {lore_text}\n"
         f"- Kayfiyat: {mood_label} | Ichki holat: {emotion_note or 'tabiiy'} | Vaqt energiyasi: {energy_note or 'kunduzgi'}\n"
-        f"{recall_block}{web_block}\n"
+        f"{time_line}"
+        f"{recall_block}{reply_block}{web_block}\n"
         "FORMAT:\n"
         "[mood:playful|warm|flirty|confident|battle|annoyed] "
         "[react:❤️|🔥|🥰|😂|🤣|😍|😘|😁|😱|🤯|😭|😢|🤔|👀|👏|👍|🎉|🤩|🤨|😴|😈|💔|💯|🤗|🙈 (ixtiyoriy, har doim emas)] "
@@ -501,10 +510,19 @@ class GeminiClient:
 
         history_contents: list[dict[str, Any]] = []
         for item in history:
+            if item.get("intent") == "gemini_unavailable":
+                continue
             role = "user" if item.get("role") == "user" else "model"
             text = str(item.get("text", "")).strip()
-            if text:
-                history_contents.append({"role": role, "parts": [{"text": text}]})
+            if not text:
+                continue
+            speaker = str(item.get("speaker") or "").strip()
+            formatted_text = f"{speaker}: {text}" if (speaker and role == "user") else text
+            # Merge consecutive same-role messages so Gemini sees clean alternating turns
+            if history_contents and history_contents[-1]["role"] == role:
+                history_contents[-1]["parts"][0]["text"] += f"\n{formatted_text}"
+            else:
+                history_contents.append({"role": role, "parts": [{"text": formatted_text}]})
 
         has_media = bool(media_bytes and media_mime)
         has_text = bool(user_text.strip())
@@ -570,7 +588,6 @@ class GeminiClient:
                 )
                 if data is None and status in (400, 429):
                     logger.info("Google Search tool rejected/rate-limited (%s); retrying without tools", status)
-                    self._key_cooldown_until.clear()
                     data, _ = self._post_generate_with_models(
                         all_candidates, base_payload, timeout=req_timeout
                     )
@@ -640,7 +657,6 @@ class GeminiClient:
             data, status = self._post_generate_with_models(all_candidates, grounded_payload, timeout=news_timeout)
             if data is None and status in (400, 429):
                 logger.info("Grounded news search tool rejected/rate-limited (%s); retrying without tools", status)
-                self._key_cooldown_until.clear()
                 data, status = self._post_generate_with_models(all_candidates, base_payload, timeout=news_timeout)
         else:
             data, status = self._post_generate_with_models(all_candidates, base_payload, timeout=news_timeout)
@@ -777,4 +793,44 @@ class GeminiClient:
                 return parsed
         except Exception as err:
             logger.warning("extract_memory_delta JSON parse failed: %s", err)
+        return None
+
+    def embed_text(self, text: str, model: str = "gemini-embedding-001") -> list[float] | None:
+        """Compute a compact text embedding vector for semantic memory recall (best-effort)."""
+        cleaned = (text or "").strip()[:1000]
+        if not self.api_keys or not cleaned:
+            return None
+        now = time.monotonic()
+        if self._bad_models_until.get(model, 0.0) > now:
+            return None
+        key_indices = self._ordered_key_indices()
+        payload: dict[str, Any] = {
+            "content": {"parts": [{"text": cleaned}]},
+            "outputDimensionality": 256,
+        }
+        timeout = httpx.Timeout(connect=3.0, read=6.0, write=4.0, pool=3.0)
+        for key_idx in key_indices:
+            key_val = self.api_keys[key_idx]
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model}:embedContent?key={key_val}"
+            )
+            try:
+                resp = self._client.post(url, json=payload, timeout=timeout)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    values = (data.get("embedding") or {}).get("values")
+                    if isinstance(values, list) and values:
+                        return [round(float(v), 4) for v in values]
+                    return None
+                if resp.status_code in (429, 403):
+                    self._key_cooldown_until[key_idx] = time.monotonic() + 120.0
+                    continue
+                if resp.status_code == 404:
+                    self._bad_models_until[model] = time.monotonic() + 1800.0
+                    return None
+                return None
+            except Exception as err:
+                logger.debug("Gemini embed_text failed (key#%d): %s", key_idx, err)
+                return None
         return None

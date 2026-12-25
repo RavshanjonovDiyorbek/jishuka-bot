@@ -7,17 +7,27 @@ import re
 _MORPH_FIXES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bqilar\s+anding\b", re.IGNORECASE), "qilarding"),
     (re.compile(r"\bqilar\s+eding\b", re.IGNORECASE), "qilarding"),
+    (re.compile(r"([a-zA-Z'ʻ]{2,})(?:vopsan|vapsan)(mi|)\b", re.IGNORECASE), r"\1vossan\2"),
+    (re.compile(r"([a-zA-Z'ʻ]{2,})vopman\b", re.IGNORECASE), r"\1vomman"),
+    (re.compile(r"([a-zA-Z'ʻ]{2,})vopti\b", re.IGNORECASE), r"\1votti"),
+    (re.compile(r"\bqulyapsan(mi|)\b", re.IGNORECASE), r"kulyapsan\1"),
 )
 
 _LEAKED_CONTROL_TAG_RE = re.compile(
     r"\[(?:mood|react|sticker)\s*:[^\]]*\]"
+    r"|\[(?:giggles|laughs|sighs|softly|whispers|excited|short pause|gasp|cheerfully)\]"
     r"|<(?:remind(?:\s+at=[\"'][^\"']*[\"'])?|user_vibe|media_note|voice)\b[^>]*>.*?</(?:remind|user_vibe|media_note|voice)>"
     r"|</?(?:remind(?:\s+at=[\"'][^\"']*[\"'])?|user_vibe|media_note|voice)\b[^>]*>",
     re.IGNORECASE | re.DOTALL,
 )
 
+_LEADING_ASALIM_RE = re.compile(
+    r"^\s*asalim\s*[,\!\.\—…\-:]+\s+(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
 _OPENER_RE = re.compile(
-    r"^\s*(voo*y+|hm+|ee+h?|ha+a+|eh+|oho+|aha+)(?:[,\.\!\?\~\-\s—…]+)(.+)$",
+    r"^\s*(voo*y+|hm+|ee+h?|ha+a+|eh+|oho+|aha+|albatta|tushunarli)(?:[,\.\!\?\~\-\s—…]+)(.+)$",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -25,13 +35,18 @@ _SPACE_RE = re.compile(r"\s{2,}")
 
 
 def sanitize_uzbek_reply(text: str) -> str:
-    """Fix known LLM morphological glitches, strip leaked control tags, and normalize whitespace."""
+    """Fix known LLM morphological glitches, Turkish ı, leaked control/audio tags, and leading filler."""
     if not text:
         return ""
     cleaned = _LEAKED_CONTROL_TAG_RE.sub(" ", text)
+    cleaned = cleaned.replace("ı", "i").replace("İ", "I")
     for pattern, repl in _MORPH_FIXES:
         cleaned = pattern.sub(repl, cleaned)
     cleaned = _SPACE_RE.sub(" ", cleaned).strip()
+    m_asalim = _LEADING_ASALIM_RE.match(cleaned)
+    if m_asalim and len(m_asalim.group(1).strip()) >= 10:
+        rest = m_asalim.group(1).strip()
+        cleaned = rest[0].upper() + rest[1:]
     return cleaned
 
 

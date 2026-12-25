@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import random
 import re
@@ -10,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from ai_engine.emotion import circadian_energy, update_emotional_state
+from ai_engine.emotion import circadian_energy, is_night_time, update_emotional_state
 from ai_engine.gemini_client import GeminiClient, build_system_prompt, parse_dual_reply
 from ai_engine.guard import dedupe_opener, sanitize_uzbek_reply
 from ai_engine.knowledge import (
@@ -32,6 +33,8 @@ from ai_engine.web_tools import (
     extract_urls,
     fetch_daily_ai_news_headlines,
     fetch_url_context,
+    filter_fresh_headlines,
+    headline_dedup_key,
     needs_web_search,
 )
 from ai_engine.zanslab_client import ZanslabClient
@@ -61,6 +64,36 @@ _RECALL_STOPWORDS: set[str] = set(_RECALL_CUES) | {
     "edi", "edim", "bilan", "uchun", "yana", "mana", "o'sha", "osha", "bir", "bu",
 }
 
+_UZ_WEEKDAYS: dict[int, str] = {
+    0: "dushanba",
+    1: "seshanba",
+    2: "chorshanba",
+    3: "payshanba",
+    4: "juma",
+    5: "shanba",
+    6: "yakshanba",
+}
+
+_URGENT_MEMORY_CUES: tuple[str, ...] = (
+    "eslat",
+    "imtihon",
+    "uchrashuv",
+    "tug'ilgan kun",
+    "tugilgan kun",
+    "ismim",
+    "ishim",
+    "ishlayman",
+    "o'qiyman",
+    "oqiyman",
+    "ko'chdim",
+    "kochdim",
+    "kasal",
+    "to'y",
+    "safar",
+    "chiptam",
+    "ertaga",
+)
+
 
 @dataclass
 class ReplyResult:
@@ -78,6 +111,7 @@ class ReplyResult:
     is_owner: bool = False
     user_name: str = "Do'stim"
     message_count: int = 0
+    should_refresh_memory: bool = False
 
     def __post_init__(self) -> None:
         if not self.bubbles and self.text:
@@ -170,6 +204,7 @@ class JishukaEngine:
             if zanslab_api_key.strip()
             else None
         )
+        self._pending_news_keys: list[str] = []
         self.rebuild_index()
 
     def get_ai_provider(self) -> str:
@@ -313,6 +348,70 @@ class JishukaEngine:
             except Exception as err:
                 logger.warning("Memory LLM provider '%s' failed: %s", name, err)
         return None
+
+    def _local_time_label(self) -> str:
+        """Format current local date, Uzbek weekday, and time for time-aware prompting."""
+        try:
+            tz: Any = ZoneInfo(self.timezone)
+        except Exception:
+            tz = timezone.utc
+        local_dt = datetime.now(timezone.utc).astimezone(tz)
+        weekday = _UZ_WEEKDAYS.get(local_dt.weekday(), "")
+        return f"{local_dt.strftime('%Y-%m-%d')}, {weekday}, {local_dt.strftime('%H:%M')} ({self.timezone})"
+
+    def needs_memory_refresh(self, text: str, message_count: int) -> bool:
+        """Trigger background memory extraction every 6 messages or immediately on important cues."""
+        if message_count > 0 and message_count % 6 == 0:
+            return True
+        lowered = (text or "").lower()
+        return any(cue in lowered for cue in _URGENT_MEMORY_CUES)
+
+    def _recall_messages(self, user_id: int, text: str) -> list[str]:
+        """Combine exact/stemmed lexical recall with optional semantic embedding recall."""
+        if not self._needs_memory_recall(text):
+            return []
+        recall_q = self._extract_recall_query(text)
+        hits: list[dict[str, Any]] = []
+        if recall_q:
+            hits.extend(self.memory.search_messages(recall_q, user_id=user_id, limit=4))
+
+        if (
+            self.gemini is not None
+            and hasattr(self.gemini, "embed_text")
+            and self.get_ai_provider() != "local"
+            and len(hits) < 4
+        ):
+            try:
+                q_vec = self.gemini.embed_text(text)
+                if isinstance(q_vec, list) and q_vec and all(isinstance(v, (int, float)) for v in q_vec):
+                    sem_hits = self.memory.semantic_search_messages(
+                        user_id, q_vec, limit=4 - len(hits)
+                    )
+                    seen_ids = {int(h["id"]) for h in hits if "id" in h}
+                    for sh in sem_hits:
+                        if int(sh["id"]) not in seen_ids:
+                            hits.append(sh)
+                            seen_ids.add(int(sh["id"]))
+            except Exception as err:
+                logger.debug("Semantic recall skipped: %s", err)
+
+        return [
+            f"[{str(h.get('created_at', ''))[:10]}] {h.get('role')}: {str(h.get('text', ''))[:140]}"
+            for h in hits[:4]
+        ]
+
+    def _build_turn_history(
+        self,
+        chat_id: int,
+        is_group: bool,
+        user_history: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Use shared group flow (with speaker names) in groups, or user history in DMs."""
+        if is_group and chat_id != 0:
+            group_rows = self.memory.get_recent_group_messages(chat_id, limit=12)
+            if group_rows:
+                return group_rows
+        return user_history
 
     def _needs_memory_recall(self, text: str) -> bool:
         lowered = text.lower()
@@ -472,6 +571,8 @@ class JishukaEngine:
         input_was_voice: bool,
         voice_mode: str = "auto",
         is_group: bool = False,
+        recent_was_voice: bool = False,
+        is_night: bool = False,
     ) -> bool:
         """Decide naturally whether this reply should be sent as a voice note or text."""
         mode = (voice_mode or "auto").lower()
@@ -481,15 +582,27 @@ class JishukaEngine:
             return True
         if input_was_voice:
             return len(text.strip()) > 0
-        if len(text.strip()) <= 22:
+        stripped = text.strip()
+        if len(stripped) <= 22:
+            return False
+        # Avoid voicing code blocks, long structured lists, or wall-of-text replies
+        if "```" in stripped or "\n- " in stripped or len(stripped) > 360:
+            return False
+        if is_night:
+            if mood in {"flirty", "warm"} and len(stripped) >= 28 and not recent_was_voice:
+                return random.random() < 0.25
+            return False
+        if recent_was_voice:
+            if mood in {"flirty", "warm"} and len(stripped) >= 36:
+                return random.random() < 0.25
             return False
         if is_group:
-            if mood in {"flirty", "warm", "playful"} and len(text.strip()) >= 28:
+            if mood in {"flirty", "warm", "playful"} and len(stripped) >= 28:
                 return random.random() < 0.40
-            return len(text.strip()) >= 42 and random.random() < 0.30
-        if mood in {"flirty", "warm"} and len(text.strip()) >= 28:
+            return len(stripped) >= 42 and random.random() < 0.30
+        if mood in {"flirty", "warm"} and len(stripped) >= 28:
             return True
-        return len(text.strip()) >= 48 and random.random() < 0.65
+        return len(stripped) >= 48 and random.random() < 0.65
 
     def reply_rich(
         self,
@@ -499,6 +612,8 @@ class JishukaEngine:
         chat_id: int = 0,
         is_group: bool = False,
         voice_mode: str = "auto",
+        reply_context: str = "",
+        recent_was_voice: bool = False,
     ) -> ReplyResult:
         """Process a user message with 3-layer memory and return structured ReplyResult."""
         ctx = self.memory.get_turn_context(user_id, tg_name, chat_id=chat_id, msg_limit=12)
@@ -580,16 +695,8 @@ class JishukaEngine:
                 if fetched:
                     web_context = fetched
 
-            recalled_messages: list[str] = []
-            if self._needs_memory_recall(text):
-                recall_q = self._extract_recall_query(text)
-                if recall_q:
-                    hits = self.memory.search_messages(recall_q, user_id=user_id, limit=4)
-                    recalled_messages = [
-                        f"[{str(h.get('created_at', ''))[:10]}] {h.get('role')}: {str(h.get('text', ''))[:140]}"
-                        for h in hits
-                    ]
-
+            recalled_messages = self._recall_messages(user_id, text)
+            turn_history = self._build_turn_history(chat_id, is_group, history)
             system_prompt = build_system_prompt(
                 user_name=display_name,
                 rank=get_rank(new_affinity),
@@ -606,10 +713,12 @@ class JishukaEngine:
                 sticker_tags=sticker_tags,
                 recalled_messages=recalled_messages,
                 web_context=web_context,
+                current_time_str=self._local_time_label(),
+                reply_context=reply_context,
             )
             use_search = needs_web_search(text)
             gemini_reply, used_provider = self._llm_generate_reply(
-                system_prompt, history, text, use_google_search=use_search
+                system_prompt, turn_history, text, use_google_search=use_search
             )
             if gemini_reply:
                 parsed = parse_dual_reply(gemini_reply)
@@ -650,7 +759,15 @@ class JishukaEngine:
                     text=visible_text,
                     voice_script=voice_script,
                     mood=final_mood,
-                    send_voice=self.should_send_voice(visible_text, final_mood, False, voice_mode, is_group),
+                    send_voice=self.should_send_voice(
+                        visible_text,
+                        final_mood,
+                        False,
+                        voice_mode,
+                        is_group,
+                        recent_was_voice=recent_was_voice,
+                        is_night=is_night_time(self.timezone),
+                    ),
                     reaction=reaction,
                     sticker_tag=sticker_tag,
                     bubbles=bubbles,
@@ -659,6 +776,7 @@ class JishukaEngine:
                     is_owner=is_owner,
                     user_name=display_name,
                     message_count=next_count,
+                    should_refresh_memory=self.needs_memory_refresh(text, next_count),
                 )
 
             # Gemini active mode: do NOT fall back to unrelated TF-IDF templates on transient API failure
@@ -797,6 +915,8 @@ class JishukaEngine:
         is_group: bool = False,
         voice_mode: str = "auto",
         media_kind: str = "",
+        reply_context: str = "",
+        recent_was_voice: bool = False,
     ) -> ReplyResult:
         """Process an image, GIF, sticker, video, PDF, or voice message via Gemini multimodal, preserving summary in memory."""
         ctx = self.memory.get_turn_context(user_id, tg_name, chat_id=chat_id, msg_limit=12)
@@ -848,9 +968,17 @@ class JishukaEngine:
                     user["custom_name"] = value
 
         display_name = self._display_name(user, facts)
-        new_affinity = min(100, int(user.get("affinity", 10)) + 2)
+        caption_sentiment = analyze_sentiment(caption)[0] if caption.strip() else "neutral"
+        if caption_sentiment == "negative":
+            new_affinity = max(0, int(user.get("affinity", 10)) - 1)
+        elif caption_sentiment in {"positive", "flirty"}:
+            new_affinity = min(100, int(user.get("affinity", 10)) + 2)
+        else:
+            new_affinity = min(100, int(user.get("affinity", 10)) + 1)
         new_mood = str(user.get("mood", "playful"))
-        if new_mood == "annoyed":
+        if caption_sentiment == "negative":
+            new_mood = "annoyed"
+        elif new_mood == "annoyed" and caption_sentiment in {"positive", "flirty"}:
             new_mood = "playful"
 
         if not self._has_active_llm():
@@ -928,11 +1056,30 @@ class JishukaEngine:
         mood_label = str(MOODS.get(new_mood, MOODS["playful"])["label"])
         old_valence = float(user.get("valence") if user.get("valence") is not None else 0.3)
         old_tension = float(user.get("tension") if user.get("tension") is not None else 0.0)
-        new_valence, new_tension, emotion_note = update_emotional_state(old_valence, old_tension, "positive", None)
+        new_valence, new_tension, emotion_note = update_emotional_state(
+            old_valence, old_tension, caption_sentiment, None
+        )
         _, energy_note = circadian_energy(self.timezone)
         sticker_tags = list(self.memory.list_sticker_tags().keys())
         episodic_list = [str(row["event_text"]) for row in episodic_rows]
         summary = str(user.get("summary") or "")
+
+        shared_lore: list[str] = []
+        web_context = ""
+        recalled_messages: list[str] = []
+        if caption.strip():
+            lore_rows = self.memory.get_relevant_lore(user_id, caption, limit=2)
+            shared_lore = [str(r["lore_text"]) for r in lore_rows]
+            for r in lore_rows:
+                self.memory.touch_shared_lore(int(r["id"]))
+            urls = extract_urls(caption)
+            if urls:
+                fetched = fetch_url_context(urls[0])
+                if fetched:
+                    web_context = fetched
+            recalled_messages = self._recall_messages(user_id, caption)
+
+        turn_history = self._build_turn_history(chat_id, is_group, history)
         system_prompt = build_system_prompt(
             user_name=display_name,
             rank=get_rank(new_affinity),
@@ -945,12 +1092,17 @@ class JishukaEngine:
             episodic_memories=episodic_list,
             emotion_note=emotion_note,
             energy_note=energy_note,
+            shared_lore=shared_lore,
             sticker_tags=sticker_tags,
+            recalled_messages=recalled_messages,
+            web_context=web_context,
+            current_time_str=self._local_time_label(),
+            reply_context=reply_context,
         )
 
         raw_reply, _ = self._llm_generate_reply(
             system_prompt,
-            history,
+            turn_history,
             prompt_text,
             media_bytes=media_bytes,
             media_mime=media_mime,
@@ -971,11 +1123,14 @@ class JishukaEngine:
                 new_tension = max(0.0, new_tension - 0.15)
                 if final_mood == "annoyed":
                     final_mood = "warm"
-            visible_text = sanitize_uzbek_reply(str(parsed["text"]))
+            recent_bot = self.memory.get_recent_bot_responses(user_id, limit=5)
+            visible_text = dedupe_opener(sanitize_uzbek_reply(str(parsed["text"])), recent_bot)
             voice_script = sanitize_uzbek_reply(str(parsed["voice_script"]))
             reaction = parsed["reaction"]
             sticker_tag = resolve_saved_sticker_tag(parsed["sticker_tag"] or "", set(sticker_tags))
             bubbles = [sanitize_uzbek_reply(b) for b in parsed["bubbles"] if sanitize_uzbek_reply(b)]
+            if bubbles:
+                bubbles[0] = dedupe_opener(bubbles[0], recent_bot)
             if not bubbles and visible_text:
                 bubbles = [visible_text]
             media_note = parsed["media_note"]
@@ -1025,7 +1180,15 @@ class JishukaEngine:
             send_voice=(
                 False
                 if media_failed
-                else self.should_send_voice(visible_text, final_mood, is_audio, voice_mode, is_group)
+                else self.should_send_voice(
+                    visible_text,
+                    final_mood,
+                    is_audio,
+                    voice_mode,
+                    is_group,
+                    recent_was_voice=recent_was_voice,
+                    is_night=is_night_time(self.timezone),
+                )
             ),
             reaction=reaction,
             sticker_tag=sticker_tag,
@@ -1035,6 +1198,7 @@ class JishukaEngine:
             is_owner=is_owner,
             user_name=display_name,
             message_count=next_count,
+            should_refresh_memory=self.needs_memory_refresh(caption or media_note or "", next_count),
         )
 
     def reply_media(
@@ -1075,10 +1239,12 @@ class JishukaEngine:
                         self.memory.set_fact(user_id, ks, vs)
 
             events = delta.get("events")
+            if not isinstance(events, list):
+                events = delta.get("episodic_events")
             if isinstance(events, list):
                 for ev in events:
                     if isinstance(ev, dict):
-                        ev_text = str(ev.get("event_text", "")).strip()[:200]
+                        ev_text = str(ev.get("event_text") or ev.get("event") or "").strip()[:200]
                         follow_up = ev.get("follow_up_at")
                         follow_iso = str(follow_up).strip() if follow_up and str(follow_up).lower() != "null" else None
                         if ev_text:
@@ -1096,6 +1262,26 @@ class JishukaEngine:
             new_summary = str(delta.get("summary") or "").strip()
             if new_summary:
                 self.memory.update_user(user_id, summary=new_summary[:600])
+
+            # Best-effort compact embeddings for recent user messages (zero foreground latency)
+            if self.gemini is not None and hasattr(self.gemini, "embed_text"):
+                recent_rows = self.memory.get_recent_messages_with_ids(user_id, limit=12, chat_id=chat_id)
+                user_rows = [
+                    r for r in recent_rows
+                    if r.get("role") == "user"
+                    and r.get("intent") != "gemini_unavailable"
+                    and len(str(r.get("text") or "").strip()) >= 12
+                ]
+                if user_rows:
+                    ids = [int(r["id"]) for r in user_rows]
+                    already = self.memory.get_indexed_message_ids(user_id, ids)
+                    for r in user_rows[-6:]:
+                        mid = int(r["id"])
+                        if mid in already:
+                            continue
+                        vec = self.gemini.embed_text(str(r["text"]))
+                        if isinstance(vec, list) and vec and all(isinstance(v, (int, float)) for v in vec):
+                            self.memory.upsert_message_vector(user_id, mid, vec)
         except Exception as err:
             logger.warning("refresh_memory_background failed: %s", err)
 
@@ -1140,6 +1326,7 @@ class JishukaEngine:
             is_group=False,
             summary=str(user.get("summary") or ""),
             episodic_memories=[str(r["event_text"]) for r in episodic_rows],
+            current_time_str=self._local_time_label(),
         )
         raw_reply, _ = self._llm_generate_reply(system_prompt, history, instruction)
         if not raw_reply:
@@ -1194,6 +1381,7 @@ class JishukaEngine:
                 is_owner=is_owner,
                 is_group=False,
                 summary=str(user.get("summary") or ""),
+                current_time_str=self._local_time_label(),
             )
             instruction = (
                 f"Foydalanuvchi oldin shuni eslatib qo'yishingni so'ragan edi: '{reminder_text}'. "
@@ -1624,20 +1812,75 @@ class JishukaEngine:
         )
         return res.text if res else None
 
+    def _load_recent_news_entries(self, ref_date_str: str) -> list[dict[str, str]]:
+        raw = self.memory.get_setting("recent_ai_news_keys", "")
+        if not raw:
+            return []
+        try:
+            items = json.loads(raw)
+            if not isinstance(items, list):
+                return []
+        except ValueError:
+            return []
+        try:
+            ref_dt = datetime.strptime(ref_date_str, "%Y-%m-%d").date()
+        except ValueError:
+            ref_dt = datetime.now(timezone.utc).date()
+        kept: list[dict[str, str]] = []
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            k = str(entry.get("key") or "").strip()
+            d = str(entry.get("date") or "").strip()
+            if not k or not d:
+                continue
+            try:
+                entry_dt = datetime.strptime(d, "%Y-%m-%d").date()
+                if (ref_dt - entry_dt).days <= 3:
+                    kept.append({"key": k, "date": d})
+            except ValueError:
+                continue
+        return kept[-80:]
+
+    def commit_last_news_keys(self, local_date_str: str) -> None:
+        """Persist candidate headline keys after successful Telegram channel delivery."""
+        if not self._pending_news_keys:
+            return
+        entries = self._load_recent_news_entries(local_date_str)
+        existing = {e["key"] for e in entries}
+        for key in self._pending_news_keys:
+            if key and key not in existing:
+                entries.append({"key": key, "date": local_date_str})
+                existing.add(key)
+        self.memory.set_setting("recent_ai_news_keys", json.dumps(entries[-80:], ensure_ascii=False))
+        self._pending_news_keys = []
+
     def generate_daily_ai_news(self, local_date_str: str) -> str | None:
         """Generate a daily high-signal Google, Antigravity & AI news digest in Uzbek from live RSS feeds."""
         if not self._has_active_llm():
             return None
         headlines = fetch_daily_ai_news_headlines(max_per_feed=6)
+        recent_entries = self._load_recent_news_entries(local_date_str)
+        seen_keys = {e["key"] for e in recent_entries}
+        fresh = filter_fresh_headlines(headlines, seen_keys)
+        selected_headlines = fresh if fresh else headlines
+        self._pending_news_keys = [
+            headline_dedup_key(item) for item in selected_headlines if headline_dedup_key(item)
+        ]
+
         headline_lines: list[str] = []
-        for item in headlines:
+        for item in selected_headlines:
             sec = item.get("section", "AI")
             title = item.get("title", "")
+            snippet = str(item.get("snippet") or "").strip()
             pub = item.get("pub_date", "")
             src = item.get("source", "")
             meta = f" ({src}, {pub})" if src or pub else ""
             if title:
-                headline_lines.append(f"- [{sec}] {title}{meta}")
+                line = f"- [{sec}] {title}{meta}"
+                if snippet:
+                    line += f"\n  Qisqacha: {snippet}"
+                headline_lines.append(line)
         rss_block = "\n".join(headline_lines) if headline_lines else "(Bugun RSS lentalaridan sarlavhalar olinmadi.)"
 
         system_prompt = (

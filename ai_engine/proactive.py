@@ -192,6 +192,7 @@ class ProactiveEngine:
         sent = await self._send_news_to_channels(channels, digest)
         if sent > 0:
             await asyncio.to_thread(self.engine.set_setting, "last_ai_news_date", target_date)
+            await asyncio.to_thread(self.engine.commit_last_news_keys, target_date)
             logger.info("Scheduled daily AI news (%s) sent to %d/%d channel(s)", target_date, sent, len(channels))
         return sent
 
@@ -210,6 +211,8 @@ class ProactiveEngine:
             if not digest:
                 return 0, len(channels), None
             sent = await self._send_news_to_channels(channels, digest)
+            if sent > 0:
+                await asyncio.to_thread(self.engine.commit_last_news_keys, local_date)
             return sent, len(channels), digest
 
     async def check_reminders_once(self) -> int:

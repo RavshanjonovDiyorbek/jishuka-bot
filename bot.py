@@ -334,6 +334,47 @@ async def _extract_message_media(bot: Bot, message: Message) -> tuple[bytes | No
 _GROUP_ANONYMOUS_BOT_ID = 1087968824
 
 
+def _extract_reply_context(message: Message, bot_id: int) -> str:
+    """Summarize the message being replied to so the LLM keeps exact conversational context."""
+    rep = message.reply_to_message
+    if rep is None:
+        return ""
+    if getattr(rep, "is_automatic_forward", False) and rep.sender_chat:
+        who = f"Kanal posti ({rep.sender_chat.title or 'kanal'})"
+    elif rep.from_user and rep.from_user.id == bot_id:
+        who = "Jishuka"
+    elif rep.from_user:
+        who = rep.from_user.first_name or "Foydalanuvchi"
+    elif rep.sender_chat:
+        who = rep.sender_chat.title or "Chat"
+    else:
+        who = "Xabar"
+
+    body = (rep.text or rep.caption or "").strip()
+    media_label = ""
+    if rep.photo:
+        media_label = "[Rasm]"
+    elif rep.animation:
+        media_label = "[GIF]"
+    elif rep.video_note:
+        media_label = "[Video xabar]"
+    elif rep.video:
+        media_label = "[Video]"
+    elif rep.voice:
+        media_label = "[Ovozli xabar]"
+    elif rep.audio:
+        media_label = "[Audio]"
+    elif rep.sticker:
+        media_label = f"[Stiker {rep.sticker.emoji or ''}]".strip()
+    elif rep.document:
+        media_label = f"[Fayl: {rep.document.file_name or 'hujjat'}]"
+
+    combined = f"{media_label} {body}".strip()
+    if not combined:
+        return ""
+    return f"{who}: {combined[:380]}"
+
+
 def _resolve_effective_user(message: Message, engine: JishukaEngine) -> tuple[int, str]:
     """Map GroupAnonymousBot (1087968824) in a managed group back to the owner who added it."""
     if message.from_user and message.from_user.id == _GROUP_ANONYMOUS_BOT_ID and message.sender_chat:
@@ -480,6 +521,7 @@ async def main() -> None:
     pending_sticker_tag: dict[int, str] = {}
     last_reaction_by_chat: dict[int, str] = {}
     last_sticker_sent_by_chat: dict[int, bool] = {}
+    last_voice_sent_by_chat: dict[int, bool] = {}
     recent_bot_active_threads: dict[tuple[int, int], float] = {}
     _ACTIVE_THREAD_TTL = 300.0
 
@@ -528,11 +570,17 @@ async def main() -> None:
             await asyncio.sleep(0.9)
             await message.reply(bubbles[1]) if is_group else await message.answer(bubbles[1])
 
-    async def _synthesize_voice(result: ReplyResult, provider: str) -> bytes | None:
+    async def _synthesize_voice(result: ReplyResult, provider: str) -> tuple[bytes | None, str, str]:
         g_voice = engine.get_setting("gemini_voice", "") or cfg.gemini_tts_voice
         e_voice = engine.get_setting("voice_id", "") or cfg.elevenlabs_voice_id
         k_voice = engine.get_setting("kotib_voice", "") or cfg.kotib_voice
         f_voice = engine.get_setting("fish_voice_id", "") or cfg.fish_voice_id
+        voice_by_prov = {
+            "kotib": k_voice,
+            "fish": f_voice,
+            "elevenlabs": e_voice,
+            "gemini": g_voice,
+        }
 
         order = [provider] + [p for p in ("kotib", "fish", "elevenlabs", "gemini") if p != provider]
         for prov in order:
@@ -561,8 +609,8 @@ async def main() -> None:
                     result.tension,
                 )
             if audio:
-                return audio
-        return None
+                return audio, prov, voice_by_prov.get(prov, e_voice)
+        return None, "", ""
 
     async def _send_jishuka_reply(
         message: Message,
@@ -620,8 +668,10 @@ async def main() -> None:
                     _keep_chat_action(bot, message.chat.id, ChatAction.RECORD_VOICE, stop_action)
                 )
                 audio_bytes: bytes | None = None
+                used_prov = provider
+                used_voice = active_voice
                 try:
-                    audio_bytes = await _synthesize_voice(result, provider)
+                    audio_bytes, used_prov, used_voice = await _synthesize_voice(result, provider)
                 finally:
                     stop_action.set()
                     with suppress(Exception):
@@ -629,6 +679,12 @@ async def main() -> None:
 
                 if audio_bytes:
                     voice_file = BufferedInputFile(audio_bytes, filename="jishuka.ogg")
+                    save_cache_key = make_voice_cache_key(
+                        used_prov or provider,
+                        used_voice or active_voice,
+                        result.mood,
+                        result.voice_script,
+                    )
                     try:
                         sent_msg = (
                             await message.reply_voice(voice_file)
@@ -638,7 +694,9 @@ async def main() -> None:
                         sent_voice_ok = True
                         if sent_msg.voice and sent_msg.voice.file_id:
                             asyncio.create_task(
-                                asyncio.to_thread(engine.set_cached_voice, cache_key, sent_msg.voice.file_id)
+                                asyncio.to_thread(
+                                    engine.set_cached_voice, save_cache_key, sent_msg.voice.file_id
+                                )
                             )
                     except Exception as err:
                         logger.warning("answer_voice failed (%s); falling back to text", err)
@@ -646,6 +704,7 @@ async def main() -> None:
         if not sent_voice_ok:
             await _send_text_bubbles(message, result, is_group)
 
+        last_voice_sent_by_chat[chat_id] = sent_voice_ok
         sent_sticker_now = False
         if result.sticker_tag and not last_sticker_sent_by_chat.get(chat_id, False):
             sticker_item = await asyncio.to_thread(engine.get_random_sticker_item, result.sticker_tag)
@@ -667,7 +726,10 @@ async def main() -> None:
 
         # Run deep memory extraction strictly AFTER reply delivery so TTS never competes for CPU/API
         bg_uid = eff_user_id or (message.from_user.id if message.from_user else None)
-        if allow_bg_memory and result.message_count > 0 and result.message_count % 6 == 0 and bg_uid:
+        should_refresh = result.should_refresh_memory or (
+            result.message_count > 0 and result.message_count % 6 == 0
+        )
+        if allow_bg_memory and should_refresh and bg_uid:
             asyncio.create_task(
                 asyncio.to_thread(engine.refresh_memory_background, bg_uid, message.chat.id)
             )
@@ -693,6 +755,12 @@ async def main() -> None:
         eff_uid, tg_name = await asyncio.to_thread(_resolve_effective_user, last_msg, engine)
         is_group = _is_group_chat(last_msg)
         voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
+        reply_ctx = ""
+        for msg_item in reversed(messages):
+            candidate = _extract_reply_context(msg_item, bot_id)
+            if candidate:
+                reply_ctx = candidate
+                break
 
         try:
             stop_typing = asyncio.Event()
@@ -708,6 +776,8 @@ async def main() -> None:
                     last_msg.chat.id,
                     is_group,
                     voice_mode,
+                    reply_ctx,
+                    last_voice_sent_by_chat.get(last_msg.chat.id, False),
                 )
             finally:
                 stop_typing.set()
@@ -1584,6 +1654,8 @@ async def main() -> None:
                 is_group,
                 voice_mode,
                 media_kind,
+                _extract_reply_context(message, bot_id),
+                last_voice_sent_by_chat.get(message.chat.id, False),
             )
         finally:
             stop_typing.set()
@@ -1658,6 +1730,8 @@ async def main() -> None:
                 is_group,
                 voice_mode,
                 media_kind,
+                _extract_reply_context(message, bot_id),
+                last_voice_sent_by_chat.get(message.chat.id, False),
             )
         finally:
             stop_typing.set()
@@ -1708,6 +1782,8 @@ async def main() -> None:
                 is_group,
                 voice_mode,
                 media_kind,
+                _extract_reply_context(message, bot_id),
+                last_voice_sent_by_chat.get(message.chat.id, False),
             )
         finally:
             stop_typing.set()
@@ -1846,6 +1922,8 @@ async def main() -> None:
                     is_group,
                     voice_mode,
                     "sticker",
+                    _extract_reply_context(message, bot_id),
+                    last_voice_sent_by_chat.get(message.chat.id, False),
                 )
             else:
                 result = await asyncio.to_thread(
@@ -1856,6 +1934,8 @@ async def main() -> None:
                     message.chat.id,
                     is_group,
                     voice_mode,
+                    _extract_reply_context(message, bot_id),
+                    last_voice_sent_by_chat.get(message.chat.id, False),
                 )
         finally:
             stop_typing.set()
@@ -1909,6 +1989,8 @@ async def main() -> None:
                     is_group,
                     voice_mode,
                     "pdf",
+                    _extract_reply_context(message, bot_id),
+                    last_voice_sent_by_chat.get(message.chat.id, False),
                 )
             else:
                 decoded = raw_bytes.decode("utf-8", errors="ignore")[:12000]
@@ -1925,6 +2007,8 @@ async def main() -> None:
                     message.chat.id,
                     is_group,
                     voice_mode,
+                    _extract_reply_context(message, bot_id),
+                    last_voice_sent_by_chat.get(message.chat.id, False),
                 )
         finally:
             stop_typing.set()

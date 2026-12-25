@@ -28,24 +28,37 @@ _SPACE_RE = re.compile(r"\s+")
 _SEARCH_KEYWORDS: tuple[str, ...] = (
     "ob-havo",
     "ob havo",
+    "bugungi ob-havo",
+    "bugungi ob havo",
     "yangilik",
+    "bugungi yangilik",
+    "so'nggi yangilik",
+    "songgi yangilik",
     "dollar",
+    "valyuta",
     "kurs",
+    "kursi",
     "narx",
-    "bugun",
-    "kecha",
+    "narxi",
     "futbol",
-    "hisob",
     "o'yin natija",
     "oyin natija",
+    "kechagi o'yin",
+    "kechagi natija",
+    "hisob necha",
+    "hisob qanday",
     "kim yutdi",
     "qidir",
     "internetdan",
     "googledan",
+    "google dan",
     "topib ber",
     "nechanchi yil",
     "qancha turadi",
+    "hozirgi narx",
     "weather",
+    "latest news",
+    "exchange rate",
     "news",
     "price",
     "score",
@@ -219,8 +232,19 @@ _AI_NEWS_RSS_FEEDS: tuple[tuple[str, str], ...] = (
 )
 
 
+def _clean_rss_snippet(raw_desc: str, max_chars: int = 220) -> str:
+    if not raw_desc:
+        return ""
+    unescaped = html.unescape(raw_desc)
+    stripped = _TAG_RE.sub(" ", unescaped)
+    cleaned = _SPACE_RE.sub(" ", html.unescape(stripped)).strip()
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
+    return cleaned
+
+
 def _parse_rss_items(xml_text: str, section: str, max_items: int = 6) -> list[dict[str, str]]:
-    """Parse RSS XML <item> elements safely into structured headline dicts."""
+    """Parse RSS XML <item> elements safely into structured headline dicts with short snippets."""
     if not xml_text or not xml_text.strip():
         return []
     try:
@@ -234,14 +258,19 @@ def _parse_rss_items(xml_text: str, section: str, max_items: int = 6) -> list[di
         title = (elem.findtext("title") or "").strip()
         if not title:
             continue
+        clean_title = _SPACE_RE.sub(" ", html.unescape(title)).strip()
         pub_date = (elem.findtext("pubDate") or "").strip()[:25]
         link = (elem.findtext("link") or "").strip()
         source_el = elem.find("source")
         source = (source_el.text or "").strip() if source_el is not None and source_el.text else ""
+        snippet = _clean_rss_snippet(elem.findtext("description") or "")
+        if snippet and snippet.lower().startswith(clean_title[:36].lower()):
+            snippet = ""
         items.append(
             {
                 "section": section,
-                "title": _SPACE_RE.sub(" ", html.unescape(title)),
+                "title": clean_title,
+                "snippet": snippet,
                 "pub_date": pub_date,
                 "source": source,
                 "link": link,
@@ -250,6 +279,23 @@ def _parse_rss_items(xml_text: str, section: str, max_items: int = 6) -> list[di
         if len(items) >= max_items:
             break
     return items
+
+
+def headline_dedup_key(item: dict[str, str]) -> str:
+    """Return a stable normalized key for deduplicating RSS headlines across days."""
+    title = _SPACE_RE.sub(" ", str(item.get("title") or "").lower()).strip()
+    return title[:56]
+
+
+def filter_fresh_headlines(
+    headlines: list[dict[str, str]],
+    seen_keys: set[str],
+) -> list[dict[str, str]]:
+    """Drop headlines whose normalized title prefix was already posted recently."""
+    if not seen_keys:
+        return list(headlines)
+    fresh = [item for item in headlines if headline_dedup_key(item) not in seen_keys]
+    return fresh
 
 
 def fetch_daily_ai_news_headlines(max_per_feed: int = 6) -> list[dict[str, str]]:

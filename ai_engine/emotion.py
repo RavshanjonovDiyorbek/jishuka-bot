@@ -6,6 +6,17 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 
+def is_night_time(tz_name: str = "Asia/Tashkent", now_utc: datetime | None = None) -> bool:
+    """Return True during late-night quiet hours (00:30-07:30 local time)."""
+    ref = now_utc or datetime.now(timezone.utc)
+    try:
+        local_dt = ref.astimezone(ZoneInfo(tz_name))
+    except Exception:
+        local_dt = ref
+    minutes = local_dt.hour * 60 + local_dt.minute
+    return 30 <= minutes < 7 * 60 + 30
+
+
 def circadian_energy(tz_name: str = "Asia/Tashkent", now_utc: datetime | None = None) -> tuple[float, str]:
     """Return (energy 0.25..0.95, acoustic/persona note) based on local time of day."""
     ref = now_utc or datetime.now(timezone.utc)
