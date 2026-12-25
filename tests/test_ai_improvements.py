@@ -577,6 +577,11 @@ class AIImprovementsTests(unittest.TestCase):
         fixed = sanitize_uzbek_reply(leaked)
         self.assertIn("dedim-da", fixed)
         self.assertNotIn("дедим", fixed)
+        # Literary/filler openers & broken intra-word spaces cleaned
+        self.assertEqual(sanitize_uzbek_reply("Oho, demak meni kuzatib yuribsan-a?"), "Demak meni kuzatib yuribsan-a?")
+        self.assertEqual(sanitize_uzbek_reply("Rostini aytsam, bu unchalik qiziq emas."), "Bu unchalik qiziq emas.")
+        self.assertEqual(sanitize_uzbek_reply("Ishonm adingmi? Yaxshi."), "Ishonmadingmi? Yaxshi.")
+        self.assertEqual(sanitize_uzbek_reply("Xulosani chiqarib olgan ing ma'qul."), "Xulosani chiqarib olganing ma'qul.")
         # Full Cyrillic / Russian replies remain untouched
         full_ru = "Привет, как дела сегодня? Всё хорошо."
         self.assertEqual(sanitize_uzbek_reply(full_ru), full_ru)

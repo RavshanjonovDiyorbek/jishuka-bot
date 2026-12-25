@@ -16,6 +16,8 @@ _MORPH_FIXES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsho['’‘ʻ`]?xvorstan", re.IGNORECASE), "sho'x"),
     (re.compile(r"\bishonmas\s+ang\b", re.IGNORECASE), "ishonmasang"),
     (re.compile(r"\bketasan\s+mi\b", re.IGNORECASE), "ketasanmi"),
+    (re.compile(r"\b([A-Za-z'ʻ]{3,}m)\s+(ading(?:mi)?|adim|adik|adingiz|asiz|asan|aman|adi)\b", re.IGNORECASE), r"\1\2"),
+    (re.compile(r"\b([A-Za-z'ʻ]{2,}gan)\s+(ing(?:ni|iz|ga|da|dan)?)\b", re.IGNORECASE), r"\1\2"),
     (re.compile(r"([A-Za-z])\s+'([A-Za-z])"), r"\1'\2"),
 )
 
@@ -30,8 +32,8 @@ _LEAKED_CONTROL_TAG_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
-_LEADING_ASALIM_RE = re.compile(
-    r"^\s*asalim\s*[,\!\.\—…\-:]+\s+(.+)$",
+_LEADING_FILLER_RE = re.compile(
+    r"^\s*(?:asalim|oho+|rostini\s+aytsam|rostdan\s+aytganda|nazarimda)\s*[,\!\.\—…\-:]+\s+(.+)$",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -93,9 +95,9 @@ def sanitize_uzbek_reply(text: str) -> str:
     for pattern, repl in _MORPH_FIXES:
         cleaned = pattern.sub(repl, cleaned)
     cleaned = _SPACE_RE.sub(" ", cleaned).strip()
-    m_asalim = _LEADING_ASALIM_RE.match(cleaned)
-    if m_asalim and len(m_asalim.group(1).strip()) >= 10:
-        rest = m_asalim.group(1).strip()
+    m_filler = _LEADING_FILLER_RE.match(cleaned)
+    if m_filler and len(m_filler.group(1).strip()) >= 10:
+        rest = m_filler.group(1).strip()
         cleaned = rest[0].upper() + rest[1:]
     lowered = cleaned.lower()
     if any(cue in lowered for cue in _SCOLDING_CUES):
