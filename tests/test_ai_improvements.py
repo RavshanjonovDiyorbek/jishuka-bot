@@ -458,6 +458,32 @@ class AIImprovementsTests(unittest.TestCase):
         self.assertEqual(self.engine.delete_all_stickers(), 1)
         self.assertEqual(self.engine.list_sticker_tags(), {})
 
+    def test_sticker_visual_description_persistence_and_logging(self) -> None:
+        from ai_engine.sticker_ai import parse_grid_classification_rich
+
+        rich = parse_grid_classification_rich("1:laugh|mushuk qattiq kulyapti\n2:mad|qiz jahl qilyapti\n99:love|skip", count=2)
+        self.assertEqual(rich, {1: ("laugh", "mushuk qattiq kulyapti"), 2: ("angry", "qiz jahl qilyapti")})
+
+        # Empty description omitted in get_random_sticker_item for backward compat
+        self.engine.add_sticker("hi", "fid_plain", 1, "sticker")
+        self.assertEqual(self.engine.get_random_sticker_item("hi"), {"file_id": "fid_plain", "media_type": "sticker"})
+
+        # Non-empty description persisted and preserved on empty update
+        self.engine.add_sticker("laugh", "fid_desc", 1, "animation", set_name="anime_pack", description="Sakura kulib turibdi")
+        self.engine.batch_upsert_stickers([("tease", "fid_desc", 1, "animation", "", "")])
+        item = self.engine.get_random_sticker_item("tease")
+        self.assertEqual(
+            item,
+            {"file_id": "fid_desc", "media_type": "animation", "description": "Sakura kulib turibdi"},
+        )
+
+        # record_sent_sticker includes the visual description in message history
+        self.engine.record_sent_sticker(91, 91, "tease", "animation", "Sakura kulib turibdi")
+        hist = self.engine.memory.get_recent_messages(91, limit=3, chat_id=91)
+        self.assertEqual(len(hist), 1)
+        self.assertIn("Sakura kulib turibdi", hist[0]["text"])
+        self.assertIn("ichida:", hist[0]["text"])
+
         # 2. guard fixes 'qo 'yib', 'uzing', echoed 'sho'xvorstansan', and removes laughing emojis on scolding replies
         cleaned = sanitize_uzbek_reply("Gapingni qara! Uzing sho'xvorstansan-a, qo 'yib so'kinishga o'tma! 🤣")
         self.assertIn("o'zing", cleaned.lower())

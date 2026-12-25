@@ -742,6 +742,7 @@ async def main() -> None:
                                 chat_id,
                                 result.sticker_tag,
                                 mtype,
+                                str(sticker_item.get("description") or ""),
                             )
                         )
                 except Exception as err:
@@ -1451,26 +1452,38 @@ async def main() -> None:
 
         downloaded = await asyncio.gather(*(_dl_saved(i, r) for i, r in enumerate(rows)))
         assigned = await asyncio.to_thread(
-            engine.classify_sticker_pack_vision,
+            engine.classify_sticker_pack_vision_rich,
             "Mavjud stiker bazasi",
             list(downloaded),
         )
         counts: dict[str, int] = {}
         updated = 0
-        batch_updates: list[tuple[str, str, int, str, str]] = []
+        described = 0
+        batch_updates: list[tuple[str, str, int, str, str, str]] = []
         for i, row in enumerate(rows):
-            new_tag = assigned.get(i) or row["tag"]
+            pair = assigned.get(i)
+            new_tag = pair[0] if pair else row["tag"]
+            new_desc = pair[1] if pair else row.get("description", "")
             if new_tag != row["tag"]:
                 updated += 1
+            if new_desc:
+                described += 1
             batch_updates.append(
-                (new_tag, row["file_id"], message.from_user.id, row["media_type"], row.get("set_name", ""))
+                (
+                    new_tag,
+                    row["file_id"],
+                    message.from_user.id,
+                    row["media_type"],
+                    row.get("set_name", ""),
+                    new_desc,
+                )
             )
             counts[new_tag] = counts.get(new_tag, 0) + 1
         await asyncio.to_thread(engine.batch_upsert_stickers, batch_updates)
         summary = ", ".join(f"{k}: {v}" for k, v in sorted(counts.items()))
         await status_msg.edit_text(
             f"✅ Qayta tahlil tugadi!\n"
-            f"• Jami: {len(rows)} ta (o'zgardi: {updated} ta)\n"
+            f"• Jami: {len(rows)} ta (o'zgardi: {updated} ta, tavsifli: {described} ta)\n"
             f"• Yangi taqsimot: {summary}"
         )
 
@@ -1863,6 +1876,7 @@ async def main() -> None:
                 inline_keyboard=[[InlineKeyboardButton(text="✅ Tugatish", callback_data="admin:st_done")]]
             )
             reason_note = ""
+            gif_desc = ""
             if tag == "__auto__":
                 media_bytes, media_mime, _, _ = await _extract_message_media(bot, message)
                 tag, reason = await asyncio.to_thread(
@@ -1874,8 +1888,10 @@ async def main() -> None:
                     True,
                 )
                 reason_note = f" ({reason})"
+                if reason and reason != "standart" and not reason.startswith("emoji ("):
+                    gif_desc = reason
             await asyncio.to_thread(
-                engine.add_sticker, tag, message.animation.file_id, message.from_user.id, "animation"
+                engine.add_sticker, tag, message.animation.file_id, message.from_user.id, "animation", "", gif_desc
             )
             tags_map = await asyncio.to_thread(engine.list_sticker_tags)
             cnt = tags_map.get(tag, 1)
@@ -2017,16 +2033,18 @@ async def main() -> None:
                             *(_dl_pack_item(i, st) for i, st in enumerate(stickers))
                         )
                         assigned = await asyncio.to_thread(
-                            engine.classify_sticker_pack_vision,
+                            engine.classify_sticker_pack_vision_rich,
                             sticker_set.title or message.sticker.set_name,
                             list(downloaded),
                         )
                         counts: dict[str, int] = {}
-                        pack_updates: list[tuple[str, str, int, str, str]] = []
+                        pack_updates: list[tuple[str, str, int, str, str, str]] = []
                         pack_name = message.sticker.set_name or ""
                         for idx, st in enumerate(stickers):
-                            st_tag = assigned.get(idx) or classify_sticker_emoji(st.emoji or "") or "tease"
-                            pack_updates.append((st_tag, st.file_id, message.from_user.id, "sticker", pack_name))
+                            pair = assigned.get(idx)
+                            st_tag = (pair[0] if pair else None) or classify_sticker_emoji(st.emoji or "") or "tease"
+                            st_desc = pair[1] if pair else ""
+                            pack_updates.append((st_tag, st.file_id, message.from_user.id, "sticker", pack_name, st_desc))
                             counts[st_tag] = counts.get(st_tag, 0) + 1
                         await asyncio.to_thread(engine.batch_upsert_stickers, pack_updates)
                         summary = ", ".join(f"{k}: {v}" for k, v in sorted(counts.items()))
@@ -2048,6 +2066,11 @@ async def main() -> None:
                             message.sticker.set_name or "",
                             False,
                         )
+                        st_desc = (
+                            reason
+                            if reason and reason != "standart" and not reason.startswith("emoji (")
+                            else ""
+                        )
                         await asyncio.to_thread(
                             engine.add_sticker,
                             st_tag,
@@ -2055,6 +2078,7 @@ async def main() -> None:
                             message.from_user.id,
                             "sticker",
                             message.sticker.set_name or "",
+                            st_desc,
                         )
                         await status_msg.edit_text(
                             f"⚠️ Butun to'plamni olib bo'lmadi, bitta stiker saqlandi -> {st_tag} ({reason}).",
@@ -2071,8 +2095,19 @@ async def main() -> None:
                     "",
                     False,
                 )
+                st_desc = (
+                    reason
+                    if reason and reason != "standart" and not reason.startswith("emoji (")
+                    else ""
+                )
                 await asyncio.to_thread(
-                    engine.add_sticker, st_tag, message.sticker.file_id, message.from_user.id, "sticker"
+                    engine.add_sticker,
+                    st_tag,
+                    message.sticker.file_id,
+                    message.from_user.id,
+                    "sticker",
+                    message.sticker.set_name or "",
+                    st_desc,
                 )
                 tags_map = await asyncio.to_thread(engine.list_sticker_tags)
                 cnt = tags_map.get(st_tag, 1)

@@ -30,6 +30,7 @@ from ai_engine.sticker_ai import (
     classify_sticker_emoji,
     normalize_sticker_tag,
     parse_grid_classification,
+    parse_grid_classification_rich,
     resolve_saved_sticker_tag,
 )
 from ai_engine.web_tools import (
@@ -1595,9 +1596,17 @@ class JishukaEngine:
         added_by: int,
         media_type: str = "sticker",
         set_name: str = "",
+        description: str = "",
     ) -> None:
-        """Save a Telegram sticker or GIF animation under a tag and optional pack name."""
-        self.memory.add_sticker(tag, file_id, added_by, media_type=media_type, set_name=set_name)
+        """Save a Telegram sticker or GIF animation under a tag, optional pack name, and description."""
+        self.memory.add_sticker(
+            tag,
+            file_id,
+            added_by,
+            media_type=media_type,
+            set_name=set_name,
+            description=description,
+        )
 
     def batch_upsert_stickers(self, items: list[tuple[Any, ...]]) -> None:
         """Save multiple Telegram sticker/GIF tag updates in a single reconnect-safe batch."""
@@ -1641,16 +1650,22 @@ class JishukaEngine:
         chat_id: int,
         tag: str,
         media_type: str = "sticker",
+        description: str = "",
     ) -> None:
-        """Log a sticker/GIF actually sent by Jishuka so follow-up questions stay grounded."""
+        """Log a sticker/GIF actually sent by Jishuka (with visual description when known)."""
         if not user_id or not tag:
             return
         label = STICKER_TAG_LABELS.get(tag, tag)
         kind = "GIF" if media_type == "animation" else "stiker"
+        clean_desc = (description or "").strip()[:140]
+        if clean_desc:
+            msg_text = f"[Man hozir {kind} yubordim — kayfiyat: {tag} ({label}), ichida: {clean_desc}]"
+        else:
+            msg_text = f"[Man hozir {kind} yubordim — kayfiyat: {tag} ({label})]"
         self.memory.add_message(
             user_id,
             "bot",
-            f"[Man hozir {kind} yubordim — kayfiyat: {tag} ({label})]",
+            msg_text,
             "bot_sticker",
             chat_id=chat_id,
         )
@@ -1663,18 +1678,14 @@ class JishukaEngine:
         """Return all saved sticker/GIF rows for batch visual re-tagging."""
         return self.memory.list_all_stickers()
 
-    def classify_sticker_pack_vision(
+    def classify_sticker_pack_vision_rich(
         self,
         pack_title: str,
         items: list[tuple[int, bytes | None, str]],
         chunk_size: int = 12,
-    ) -> dict[int, str]:
-        """Visually classify every sticker in a pack using batched 4xN contact-sheet grids.
-
-        Each item is (original_index, image_or_video_bytes, telegram_emoji).
-        Uses only ~1 Vision API request per 12 stickers and falls back to emoji mapping on gaps.
-        """
-        assigned: dict[int, str] = {}
+    ) -> dict[int, tuple[str, str]]:
+        """Visually classify every sticker in a pack into (mood_tag, short_uz_description)."""
+        assigned: dict[int, tuple[str, str]] = {}
         with_media = [(idx, raw, emo) for idx, raw, emo in items if raw]
         allowed = ", ".join(STICKER_TAGS)
         safe_chunk = max(1, min(int(chunk_size), 12))
@@ -1696,24 +1707,24 @@ class JishukaEngine:
                 layout_hint = ", ".join(layout_lines)
 
                 sys_p = (
-                    "Sen Telegram stiker/GIF kayfiyatini RASMDAGI haqiqiy yuz ifodasi va hissiyotiga qarab ajratuvchi mutaxassissan.\n"
+                    "Sen Telegram stiker/GIF kayfiyatini va ichidagi tasvirni RASMDAGI haqiqiy ko'rinishiga qarab aniqlovchi mutaxassissan.\n"
                     f"Ruxsat etilgan teglar: {allowed}\n"
-                    "Har bir katak uchun FAQAT `raqam:teg` formatida alohida qator yoz (qo'shimcha gap yozma)."
+                    "Har bir katak uchun FAQAT `raqam:teg|3-6 so'zli qisqa o'zbekcha tasvir` formatida alohida qator yoz (masalan: `1:laugh|mushuk qattiq kulyapti`)."
                 )
                 user_p = (
                     f"To'plam: {pack_title or 'Stiker to‘plami'}. "
                     f"Rasmda jami {len(chunk)} ta alohida stiker ({rows} qator x {cols} ustun) chapdan o'ngga, yuqoridan pastga joylangan: {layout_hint}.\n"
-                    "DIQQAT: Har bir stikerning HAQIQIY yuz ifodasi, ko'zi, og'zi, qo'l harakati, yig'isi, jahli, uyalishi, kulgisi yoki yurakchalariga qarab eng mos tegni tanla.\n"
+                    "DIQQAT: Har bir stikerning HAQIQIY yuz ifodasi, qahramoni, harakati va agar yozuv bo'lsa qisqa mazmunini yozib, eng mos tegni tanla.\n"
                     f"1 dan {len(chunk)} gacha barcha raqamlarga javob ber."
                 )
                 raw_reply, _ = self._llm_generate_reply(
                     sys_p, [], user_p, media_bytes=grid_bytes, media_mime="image/jpeg"
                 )
                 if raw_reply:
-                    parsed = parse_grid_classification(raw_reply, len(chunk))
-                    for pos_1based, tag in parsed.items():
+                    parsed_rich = parse_grid_classification_rich(raw_reply, len(chunk))
+                    for pos_1based, (tag, desc) in parsed_rich.items():
                         orig_idx = chunk[pos_1based - 1][0]
-                        assigned[orig_idx] = tag
+                        assigned[orig_idx] = (tag, desc)
 
         # Fallback for any sticker without media bytes or omitted by Vision
         unmapped_emojis: list[tuple[int, str]] = []
@@ -1722,14 +1733,25 @@ class JishukaEngine:
                 continue
             guess = classify_sticker_emoji(emo)
             if guess:
-                assigned[idx] = guess
+                assigned[idx] = (guess, "")
             elif emo:
                 unmapped_emojis.append((idx, emo))
 
         if unmapped_emojis and self._has_active_llm():
-            assigned.update(self.classify_sticker_pack_emojis(pack_title, unmapped_emojis))
+            for idx, tag in self.classify_sticker_pack_emojis(pack_title, unmapped_emojis).items():
+                assigned[idx] = (tag, "")
 
         return assigned
+
+    def classify_sticker_pack_vision(
+        self,
+        pack_title: str,
+        items: list[tuple[int, bytes | None, str]],
+        chunk_size: int = 12,
+    ) -> dict[int, str]:
+        """Visually classify every sticker in a pack into mood tags (backward-compatible wrapper)."""
+        rich = self.classify_sticker_pack_vision_rich(pack_title, items, chunk_size=chunk_size)
+        return {idx: tag for idx, (tag, _) in rich.items()}
 
     def classify_sticker_media(
         self,

@@ -172,12 +172,12 @@ def _resolve_ffmpeg_bin() -> str | None:
         return None
 
 
-_GRID_LINE_RE = re.compile(r"^\s*[-*•]?\s*(\d{1,3})\s*[:=\-.)]\s*([a-zA-Z_]+)")
+_GRID_LINE_RE = re.compile(r"^\s*[-*•]?\s*(\d{1,3})\s*[:=\-.)]\s*([a-zA-Z_]+)(?:\s*\|\s*(.+?))?\s*$")
 
 
-def parse_grid_classification(raw_text: str, count: int) -> dict[int, str]:
-    """Parse Vision grid classification lines ('1:laugh', '2:angry|izoh') into {1..count: tag}."""
-    result: dict[int, str] = {}
+def parse_grid_classification_rich(raw_text: str, count: int) -> dict[int, tuple[str, str]]:
+    """Parse Vision grid lines ('1:laugh|mushuk kulyapti', '2:angry') into {1..count: (tag, desc)}."""
+    result: dict[int, tuple[str, str]] = {}
     if not raw_text or count <= 0:
         return result
     for line in raw_text.splitlines():
@@ -189,8 +189,15 @@ def parse_grid_classification(raw_text: str, count: int) -> dict[int, str]:
             continue
         norm = normalize_sticker_tag(m.group(2))
         if norm:
-            result[idx] = norm
+            desc = (m.group(3) or "").strip(" .,;:|[]")[:120]
+            result[idx] = (norm, desc)
     return result
+
+
+def parse_grid_classification(raw_text: str, count: int) -> dict[int, str]:
+    """Parse Vision grid classification lines ('1:laugh', '2:angry|izoh') into {1..count: tag}."""
+    rich = parse_grid_classification_rich(raw_text, count)
+    return {idx: tag for idx, (tag, _) in rich.items()}
 
 
 def build_sticker_grid_jpeg(tiles: list[bytes], cols: int = 4, cell_size: int = 256) -> bytes | None:

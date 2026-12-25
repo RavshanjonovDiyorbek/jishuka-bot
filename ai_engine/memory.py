@@ -259,6 +259,7 @@ class MemoryStore:
                     file_id TEXT PRIMARY KEY,
                     media_type TEXT DEFAULT 'sticker',
                     set_name TEXT,
+                    description TEXT,
                     added_by BIGINT,
                     created_at TEXT NOT NULL
                 )
@@ -304,6 +305,7 @@ class MemoryStore:
                 "ALTER TABLE messages ADD COLUMN IF NOT EXISTS chat_id BIGINT DEFAULT 0",
                 "ALTER TABLE stickers ADD COLUMN IF NOT EXISTS media_type TEXT DEFAULT 'sticker'",
                 "ALTER TABLE stickers ADD COLUMN IF NOT EXISTS set_name TEXT",
+                "ALTER TABLE stickers ADD COLUMN IF NOT EXISTS description TEXT",
                 "CREATE INDEX IF NOT EXISTS idx_messages_user_chat_id ON messages (user_id, chat_id, id DESC)",
                 "CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders (done, remind_at)",
                 "CREATE INDEX IF NOT EXISTS idx_msg_vectors_user ON message_vectors (user_id, message_id DESC)",
@@ -411,6 +413,7 @@ class MemoryStore:
                             file_id TEXT PRIMARY KEY,
                             media_type TEXT DEFAULT 'sticker',
                             set_name TEXT,
+                            description TEXT,
                             added_by INTEGER,
                             created_at TEXT NOT NULL
                         );
@@ -466,6 +469,8 @@ class MemoryStore:
                     self._exec("ALTER TABLE stickers ADD COLUMN media_type TEXT DEFAULT 'sticker'")
                 if "set_name" not in sticker_cols:
                     self._exec("ALTER TABLE stickers ADD COLUMN set_name TEXT")
+                if "description" not in sticker_cols:
+                    self._exec("ALTER TABLE stickers ADD COLUMN description TEXT")
 
                 self._exec(
                     "CREATE INDEX IF NOT EXISTS idx_messages_user_chat_id ON messages (user_id, chat_id, id DESC)"
@@ -963,25 +968,28 @@ class MemoryStore:
         added_by: int,
         media_type: str = "sticker",
         set_name: str = "",
+        description: str = "",
     ) -> None:
-        """Save a sticker or GIF animation file_id under a mood/expression tag and optional pack name."""
+        """Save a sticker or GIF animation file_id under a mood tag, optional pack name, and visual description."""
         clean_tag = tag.strip().lower()
         clean_type = media_type.strip().lower() if media_type else "sticker"
         clean_set = (set_name or "").strip()[:120]
+        clean_desc = (description or "").strip()[:140]
         if clean_type not in {"sticker", "animation"}:
             clean_type = "sticker"
         if not clean_tag or not file_id:
             return
         self._exec(
             """
-            INSERT INTO stickers (tag, file_id, media_type, set_name, added_by, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO stickers (tag, file_id, media_type, set_name, description, added_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (file_id) DO UPDATE SET
                 tag = excluded.tag,
                 media_type = excluded.media_type,
-                set_name = COALESCE(NULLIF(excluded.set_name, ''), stickers.set_name)
+                set_name = COALESCE(NULLIF(excluded.set_name, ''), stickers.set_name),
+                description = COALESCE(NULLIF(excluded.description, ''), stickers.description)
             """,
-            (clean_tag, file_id, clean_type, clean_set, added_by, _utc_now()),
+            (clean_tag, file_id, clean_type, clean_set, clean_desc, added_by, _utc_now()),
         )
 
     def batch_upsert_stickers(self, items: list[tuple[Any, ...]]) -> None:
@@ -989,36 +997,38 @@ class MemoryStore:
         if not items:
             return
         now = _utc_now()
-        cleaned: list[tuple[str, str, str, str, int, str]] = []
+        cleaned: list[tuple[str, str, str, str, str, int, str]] = []
         for entry in items:
             tag = str(entry[0] or "")
             file_id = str(entry[1] or "")
             added_by = int(entry[2])
             media_type = str(entry[3] or "sticker")
             set_name = str(entry[4] or "").strip()[:120] if len(entry) > 4 else ""
+            desc = str(entry[5] or "").strip()[:140] if len(entry) > 5 else ""
             ct = tag.strip().lower()
             cm = media_type.strip().lower()
             if cm not in {"sticker", "animation"}:
                 cm = "sticker"
             if ct and file_id:
-                cleaned.append((ct, file_id, cm, set_name, added_by, now))
+                cleaned.append((ct, file_id, cm, set_name, desc, added_by, now))
         if not cleaned:
             return
         if self.is_postgres:
             # One multi-row upsert avoids dozens of sequential unnamed prepared statements on PgBouncer
             for start in range(0, len(cleaned), 25):
                 chunk = cleaned[start : start + 25]
-                placeholders = ", ".join("(%s, %s, %s, %s, %s, %s)" for _ in chunk)
+                placeholders = ", ".join("(%s, %s, %s, %s, %s, %s, %s)" for _ in chunk)
                 params: list[Any] = []
                 for row in chunk:
                     params.extend(row)
                 sql = (
-                    f"INSERT INTO stickers (tag, file_id, media_type, set_name, added_by, created_at) "
+                    f"INSERT INTO stickers (tag, file_id, media_type, set_name, description, added_by, created_at) "
                     f"VALUES {placeholders} "
                     f"ON CONFLICT (file_id) DO UPDATE SET "
                     f"tag = EXCLUDED.tag, "
                     f"media_type = EXCLUDED.media_type, "
-                    f"set_name = COALESCE(NULLIF(EXCLUDED.set_name, ''), stickers.set_name)"
+                    f"set_name = COALESCE(NULLIF(EXCLUDED.set_name, ''), stickers.set_name), "
+                    f"description = COALESCE(NULLIF(EXCLUDED.description, ''), stickers.description)"
                 )
                 with self._lock:
                     for attempt in range(3):
@@ -1040,12 +1050,13 @@ class MemoryStore:
             with self._conn:
                 self._conn.executemany(
                     """
-                    INSERT INTO stickers (tag, file_id, media_type, set_name, added_by, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO stickers (tag, file_id, media_type, set_name, description, added_by, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (file_id) DO UPDATE SET
                         tag = excluded.tag,
                         media_type = excluded.media_type,
-                        set_name = COALESCE(NULLIF(excluded.set_name, ''), stickers.set_name)
+                        set_name = COALESCE(NULLIF(excluded.set_name, ''), stickers.set_name),
+                        description = COALESCE(NULLIF(excluded.description, ''), stickers.description)
                     """,
                     cleaned,
                 )
@@ -1053,14 +1064,19 @@ class MemoryStore:
     def get_random_sticker_item(self, tag: str) -> dict[str, str] | None:
         """Pick a random saved sticker or GIF animation item matching tag."""
         rows = self._fetchall(
-            "SELECT file_id, COALESCE(media_type, 'sticker') AS media_type FROM stickers WHERE tag = ?",
+            "SELECT file_id, COALESCE(media_type, 'sticker') AS media_type, COALESCE(description, '') AS description "
+            "FROM stickers WHERE tag = ?",
             (tag.strip().lower(),),
         )
         if not rows:
             return None
         chosen = random.choice(rows)
         mtype = str(chosen.get("media_type") or "sticker").strip().lower() or "sticker"
-        return {"file_id": str(chosen["file_id"]), "media_type": mtype}
+        item: dict[str, str] = {"file_id": str(chosen["file_id"]), "media_type": mtype}
+        desc = str(chosen.get("description") or "").strip()
+        if desc:
+            item["description"] = desc
+        return item
 
     def get_random_sticker(self, tag: str) -> str | None:
         """Pick a random sticker file_id matching tag."""
@@ -1156,7 +1172,8 @@ class MemoryStore:
     def list_all_stickers(self) -> list[dict[str, str]]:
         """Return all saved stickers/GIFs for batch visual re-tagging."""
         rows = self._fetchall(
-            "SELECT file_id, tag, COALESCE(media_type, 'sticker') AS media_type, COALESCE(set_name, '') AS set_name "
+            "SELECT file_id, tag, COALESCE(media_type, 'sticker') AS media_type, "
+            "COALESCE(set_name, '') AS set_name, COALESCE(description, '') AS description "
             "FROM stickers ORDER BY created_at ASC"
         )
         return [
@@ -1165,6 +1182,7 @@ class MemoryStore:
                 "tag": str(r["tag"]),
                 "media_type": str(r.get("media_type") or "sticker"),
                 "set_name": str(r.get("set_name") or ""),
+                "description": str(r.get("description") or ""),
             }
             for r in rows
         ]
