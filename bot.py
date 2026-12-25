@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import logging
 import sys
@@ -156,17 +157,24 @@ def _build_channels_menu(engine: JishukaEngine) -> tuple[str, InlineKeyboardMark
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def _pack_short_id(set_name: str) -> str:
+    return hashlib.sha1(set_name.encode("utf-8")).hexdigest()[:12]
+
+
 def _build_stickers_menu(engine: JishukaEngine) -> tuple[str, InlineKeyboardMarkup]:
     tags_map = engine.list_sticker_tags()
+    packs = engine.list_sticker_packs()
     if tags_map:
         saved_lines = ", ".join(f"`{t}` ({c})" for t, c in tags_map.items())
     else:
         saved_lines = "_Hozircha saqlangan stiker yo'q_"
+    pack_line = f"\n• Saqlangan to'plamlar: **{len(packs)}** ta" if packs else ""
     text = (
         "🎭 **Jishuka Stiker va GIF Boshqaruvi**\n\n"
-        f"• Saqlangan teglar: {saved_lines}\n\n"
-        "Shunchaki stiker tashlasangiz — uning butun to‘plamini avtomatik qo‘shib, har birini kayfiyatiga qarab o‘zi teglaydi!\n"
-        "GIF tashlasangiz — o‘zi ko‘rib mos kayfiyatga saqlaydi."
+        f"• Saqlangan teglar: {saved_lines}{pack_line}\n\n"
+        "Shunchaki stiker tashlasangiz — uning butun to‘plamini avtomatik qo‘shib, har birini rasmi bo‘yicha teglaydi!\n"
+        "• To‘plamni o‘chirish: **🗑 O‘chirish** tugmasi yoki stikerga reply qilib `/delpack`\n"
+        "• Bitta stiker/GIF o‘chirish: reply qilib `/delsticker`"
     )
     rows: list[list[InlineKeyboardButton]] = [
         [InlineKeyboardButton(text="🤖 Aqlli qo'shish (Stiker to'plam / GIF)", callback_data="admin:st_add:__auto__")]
@@ -183,7 +191,7 @@ def _build_stickers_menu(engine: JishukaEngine) -> tuple[str, InlineKeyboardMark
         rows.append(current_row)
     rows.append(
         [
-            InlineKeyboardButton(text="🗑 Tegni tozalash", callback_data="admin:st_clear_menu"),
+            InlineKeyboardButton(text="🗑 O'chirish / Tozalash", callback_data="admin:st_clear_menu"),
             InlineKeyboardButton(text="◀️ Orqaga", callback_data="admin:stats"),
         ]
     )
@@ -1200,24 +1208,79 @@ async def main() -> None:
             await callback.message.edit_text(st_text, reply_markup=st_markup, parse_mode="Markdown")
         elif action == "st_clear_menu":
             tags_map = await asyncio.to_thread(engine.list_sticker_tags)
-            if not tags_map:
+            packs = await asyncio.to_thread(engine.list_sticker_packs)
+            if not tags_map and not packs:
                 await callback.answer("O'chirish uchun saqlangan stiker yo'q!", show_alert=True)
                 return
             await callback.answer()
             del_rows: list[list[InlineKeyboardButton]] = []
+            for p in packs[:12]:
+                pname = str(p["set_name"])
+                pcnt = int(p["count"])
+                del_rows.append(
+                    [
+                        InlineKeyboardButton(
+                            text=f"📦 {pname[:24]} ({pcnt})",
+                            callback_data=f"admin:st_pdel:{_pack_short_id(pname)}",
+                        )
+                    ]
+                )
             curr: list[InlineKeyboardButton] = []
             for t, cnt in tags_map.items():
-                curr.append(InlineKeyboardButton(text=f"🗑 {t} ({cnt})", callback_data=f"admin:st_del:{t}"))
+                curr.append(InlineKeyboardButton(text=f"🏷 {t} ({cnt})", callback_data=f"admin:st_del:{t}"))
                 if len(curr) == 2:
                     del_rows.append(curr)
                     curr = []
             if curr:
                 del_rows.append(curr)
+            total_cnt = sum(tags_map.values())
+            if total_cnt > 0:
+                del_rows.append(
+                    [InlineKeyboardButton(text=f"🔥 Hammasini o'chirish ({total_cnt})", callback_data="admin:st_del_all_ask")]
+                )
             del_rows.append([InlineKeyboardButton(text="◀️ Orqaga", callback_data="admin:stickers")])
-            await callback.message.edit_text(
-                "🗑 Qaysi tegdagi stiker/GIF’larni tozalamoqchisiz?",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=del_rows),
+            pack_note = (
+                "• **📦** — butun stiker to'plamini o'chirish\n"
+                if packs
+                else "• _(Eski to'plamni o'chirish uchun stikerga reply qilib `/delpack` yozing)_\n"
             )
+            await callback.message.edit_text(
+                "🗑 **Stiker / GIF o'chirish:**\n\n"
+                f"{pack_note}"
+                "• **🏷** — teg bo'yicha o'chirish\n"
+                "• Bitta stiker/GIF uchun reply qilib `/delsticker` yozing",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=del_rows),
+                parse_mode="Markdown",
+            )
+        elif action.startswith("st_pdel:"):
+            pid = action.split(":", 1)[1].strip()
+            packs = await asyncio.to_thread(engine.list_sticker_packs)
+            target_name = next((str(p["set_name"]) for p in packs if _pack_short_id(str(p["set_name"])) == pid), "")
+            if not target_name:
+                await callback.answer("To'plam topilmadi!", show_alert=True)
+                return
+            deleted = await asyncio.to_thread(engine.delete_stickers_by_pack, target_name)
+            await callback.answer(f"📦 '{target_name}' dan {deleted} ta o'chirildi!")
+            st_text, st_markup = await asyncio.to_thread(_build_stickers_menu, engine)
+            await callback.message.edit_text(st_text, reply_markup=st_markup, parse_mode="Markdown")
+        elif action == "st_del_all_ask":
+            await callback.answer()
+            confirm_kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="✅ Ha, hammasini o'chir", callback_data="admin:st_del_all_yes")],
+                    [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="admin:st_clear_menu")],
+                ]
+            )
+            await callback.message.edit_text(
+                "⚠️ **Barcha saqlangan stiker va GIF’lar o'chirilsinmi?**\nBu amalni qaytarib bo'lmaydi.",
+                reply_markup=confirm_kb,
+                parse_mode="Markdown",
+            )
+        elif action == "st_del_all_yes":
+            deleted = await asyncio.to_thread(engine.delete_all_stickers)
+            await callback.answer(f"🗑 Jami {deleted} ta stiker/GIF o'chirildi!")
+            st_text, st_markup = await asyncio.to_thread(_build_stickers_menu, engine)
+            await callback.message.edit_text(st_text, reply_markup=st_markup, parse_mode="Markdown")
         elif action.startswith("st_del:"):
             tag = action.split(":", 1)[1].strip().lower()
             deleted = await asyncio.to_thread(engine.delete_stickers_by_tag, tag)
@@ -1394,12 +1457,14 @@ async def main() -> None:
         )
         counts: dict[str, int] = {}
         updated = 0
-        batch_updates: list[tuple[str, str, int, str]] = []
+        batch_updates: list[tuple[str, str, int, str, str]] = []
         for i, row in enumerate(rows):
             new_tag = assigned.get(i) or row["tag"]
             if new_tag != row["tag"]:
                 updated += 1
-            batch_updates.append((new_tag, row["file_id"], message.from_user.id, row["media_type"]))
+            batch_updates.append(
+                (new_tag, row["file_id"], message.from_user.id, row["media_type"], row.get("set_name", ""))
+            )
             counts[new_tag] = counts.get(new_tag, 0) + 1
         await asyncio.to_thread(engine.batch_upsert_stickers, batch_updates)
         summary = ", ".join(f"{k}: {v}" for k, v in sorted(counts.items()))
@@ -1408,6 +1473,65 @@ async def main() -> None:
             f"• Jami: {len(rows)} ta (o'zgardi: {updated} ta)\n"
             f"• Yangi taqsimot: {summary}"
         )
+
+    @dp.message(Command("delpack"))
+    async def cmd_delpack(message: Message) -> None:
+        if not await _check_access(message, engine):
+            return
+        arg = (message.text or "").partition(" ")[2].strip()
+        replied = message.reply_to_message
+        target_set = arg
+        if not target_set and replied and replied.sticker and replied.sticker.set_name:
+            target_set = replied.sticker.set_name
+        if not target_set:
+            packs = await asyncio.to_thread(engine.list_sticker_packs)
+            if packs:
+                lines = "\n".join(f"• `{p['set_name']}` ({p['count']} ta)" for p in packs[:20])
+                await message.answer(
+                    "O'chirish uchun to'plamdagi **istalgan stikerga reply** qilib `/delpack` yozing yoki `/delpack TOPLAM_NOMI` kiriting.\n\n"
+                    f"Saqlangan to'plamlar:\n{lines}",
+                    parse_mode="Markdown",
+                )
+            else:
+                await message.answer(
+                    "O'chirish uchun to'plamdagi **istalgan stikerga reply** qilib `/delpack` yozing "
+                    "(yoki `/admin → 🎭 Stikerlar → 🗑 O'chirish / Tozalash` dan foydalaning).",
+                    parse_mode="Markdown",
+                )
+            return
+
+        deleted = await asyncio.to_thread(engine.delete_stickers_by_pack, target_set)
+        # Also fetch live Telegram pack file_ids so legacy packs (saved before set_name column) are deleted too!
+        try:
+            ss = await bot.get_sticker_set(target_set)
+            fids = [st.file_id for st in (ss.stickers or []) if st.file_id]
+            if fids:
+                deleted += await asyncio.to_thread(engine.delete_stickers_by_file_ids, fids)
+        except Exception as err:
+            logger.debug("get_sticker_set during /delpack skipped (%s): %s", target_set, err)
+        if deleted > 0:
+            await message.answer(f"🗑 `{target_set}` to'plamidan **{deleted}** ta stiker o'chirildi!", parse_mode="Markdown")
+        else:
+            await message.answer(f"`{target_set}` to'plamidan bazada stiker topilmadi.", parse_mode="Markdown")
+
+    @dp.message(Command("delsticker"))
+    async def cmd_delsticker(message: Message) -> None:
+        if not await _check_access(message, engine):
+            return
+        replied = message.reply_to_message
+        fid = ""
+        if replied and replied.sticker:
+            fid = replied.sticker.file_id
+        elif replied and replied.animation:
+            fid = replied.animation.file_id
+        if not fid:
+            await message.answer("O'chirmoqchi bo'lgan **stiker yoki GIF’ga reply** qilib `/delsticker` yozing.", parse_mode="Markdown")
+            return
+        removed = await asyncio.to_thread(engine.delete_sticker_by_file_id, fid)
+        if removed:
+            await message.answer("🗑 Stiker/GIF bazadan o'chirildi!")
+        else:
+            await message.answer("Bu stiker/GIF bazada topilmadi.")
 
     @dp.message(Command("aimode"))
     async def cmd_aimode(message: Message) -> None:
@@ -1898,10 +2022,11 @@ async def main() -> None:
                             list(downloaded),
                         )
                         counts: dict[str, int] = {}
-                        pack_updates: list[tuple[str, str, int, str]] = []
+                        pack_updates: list[tuple[str, str, int, str, str]] = []
+                        pack_name = message.sticker.set_name or ""
                         for idx, st in enumerate(stickers):
                             st_tag = assigned.get(idx) or classify_sticker_emoji(st.emoji or "") or "tease"
-                            pack_updates.append((st_tag, st.file_id, message.from_user.id, "sticker"))
+                            pack_updates.append((st_tag, st.file_id, message.from_user.id, "sticker", pack_name))
                             counts[st_tag] = counts.get(st_tag, 0) + 1
                         await asyncio.to_thread(engine.batch_upsert_stickers, pack_updates)
                         summary = ", ".join(f"{k}: {v}" for k, v in sorted(counts.items()))
@@ -1924,7 +2049,12 @@ async def main() -> None:
                             False,
                         )
                         await asyncio.to_thread(
-                            engine.add_sticker, st_tag, message.sticker.file_id, message.from_user.id, "sticker"
+                            engine.add_sticker,
+                            st_tag,
+                            message.sticker.file_id,
+                            message.from_user.id,
+                            "sticker",
+                            message.sticker.set_name or "",
                         )
                         await status_msg.edit_text(
                             f"⚠️ Butun to'plamni olib bo'lmadi, bitta stiker saqlandi -> {st_tag} ({reason}).",
@@ -1953,7 +2083,12 @@ async def main() -> None:
                 return
 
             await asyncio.to_thread(
-                engine.add_sticker, tag, message.sticker.file_id, message.from_user.id, "sticker"
+                engine.add_sticker,
+                tag,
+                message.sticker.file_id,
+                message.from_user.id,
+                "sticker",
+                message.sticker.set_name or "",
             )
             tags_map = await asyncio.to_thread(engine.list_sticker_tags)
             cnt = tags_map.get(tag, 1)

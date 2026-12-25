@@ -1594,11 +1594,12 @@ class JishukaEngine:
         file_id: str,
         added_by: int,
         media_type: str = "sticker",
+        set_name: str = "",
     ) -> None:
-        """Save a Telegram sticker or GIF animation under a tag."""
-        self.memory.add_sticker(tag, file_id, added_by, media_type=media_type)
+        """Save a Telegram sticker or GIF animation under a tag and optional pack name."""
+        self.memory.add_sticker(tag, file_id, added_by, media_type=media_type, set_name=set_name)
 
-    def batch_upsert_stickers(self, items: list[tuple[str, str, int, str]]) -> None:
+    def batch_upsert_stickers(self, items: list[tuple[Any, ...]]) -> None:
         """Save multiple Telegram sticker/GIF tag updates in a single reconnect-safe batch."""
         self.memory.batch_upsert_stickers(items)
 
@@ -1613,6 +1614,26 @@ class JishukaEngine:
     def delete_stickers_by_tag(self, tag: str) -> int:
         """Delete all saved stickers/GIFs for a tag and return count deleted."""
         return self.memory.delete_stickers_by_tag(tag)
+
+    def delete_stickers_by_pack(self, set_name: str) -> int:
+        """Delete all saved stickers belonging to a pack name."""
+        return self.memory.delete_stickers_by_pack(set_name)
+
+    def delete_stickers_by_file_ids(self, file_ids: list[str]) -> int:
+        """Delete all saved stickers/GIFs matching the given file_ids."""
+        return self.memory.delete_stickers_by_file_ids(file_ids)
+
+    def delete_sticker_by_file_id(self, file_id: str) -> bool:
+        """Delete a single saved sticker/GIF by file_id."""
+        return self.memory.delete_sticker_by_file_id(file_id)
+
+    def delete_all_stickers(self) -> int:
+        """Delete ALL saved stickers and GIFs."""
+        return self.memory.delete_all_stickers()
+
+    def list_sticker_packs(self) -> list[dict[str, Any]]:
+        """List saved sticker packs with item counts."""
+        return self.memory.list_sticker_packs()
 
     def record_sent_sticker(
         self,

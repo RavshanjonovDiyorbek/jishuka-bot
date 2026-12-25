@@ -434,6 +434,30 @@ class AIImprovementsTests(unittest.TestCase):
         # Minor Uzbek spacing typos caught cleanly
         self.assertEqual(sanitize_uzbek_reply("ishonmas ang, ketasan mi"), "ishonmasang, ketasanmi")
 
+    def test_sticker_pack_tracking_and_deletion(self) -> None:
+        self.engine.add_sticker("laugh", "fid_p1_a", 1, "sticker", set_name="pack_one")
+        self.engine.add_sticker("angry", "fid_p1_b", 1, "sticker", set_name="pack_one")
+        self.engine.add_sticker("love", "fid_p2_a", 1, "sticker", set_name="pack_two")
+        self.engine.add_sticker("cool", "fid_gif_1", 1, "animation")
+
+        # Re-tagging with empty set_name must preserve existing set_name
+        self.engine.batch_upsert_stickers([("shock", "fid_p1_a", 1, "sticker", "")])
+        packs = self.engine.list_sticker_packs()
+        self.assertEqual(packs, [{"set_name": "pack_one", "count": 2}, {"set_name": "pack_two", "count": 1}])
+
+        # Delete pack_one across all mood tags without affecting pack_two or GIF
+        self.assertEqual(self.engine.delete_stickers_by_pack("pack_one"), 2)
+        self.assertEqual(self.engine.list_sticker_packs(), [{"set_name": "pack_two", "count": 1}])
+        self.assertIsNotNone(self.engine.get_random_sticker_item("cool"))
+
+        # Delete single sticker by file_id
+        self.assertTrue(self.engine.delete_sticker_by_file_id("fid_gif_1"))
+        self.assertIsNone(self.engine.get_random_sticker_item("cool"))
+
+        # Delete all remaining stickers
+        self.assertEqual(self.engine.delete_all_stickers(), 1)
+        self.assertEqual(self.engine.list_sticker_tags(), {})
+
         # 2. guard fixes 'qo 'yib', 'uzing', echoed 'sho'xvorstansan', and removes laughing emojis on scolding replies
         cleaned = sanitize_uzbek_reply("Gapingni qara! Uzing sho'xvorstansan-a, qo 'yib so'kinishga o'tma! 🤣")
         self.assertIn("o'zing", cleaned.lower())

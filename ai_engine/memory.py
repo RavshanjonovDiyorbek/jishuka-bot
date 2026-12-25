@@ -258,6 +258,7 @@ class MemoryStore:
                     tag TEXT NOT NULL,
                     file_id TEXT PRIMARY KEY,
                     media_type TEXT DEFAULT 'sticker',
+                    set_name TEXT,
                     added_by BIGINT,
                     created_at TEXT NOT NULL
                 )
@@ -302,6 +303,7 @@ class MemoryStore:
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS tension DOUBLE PRECISION DEFAULT 0.0",
                 "ALTER TABLE messages ADD COLUMN IF NOT EXISTS chat_id BIGINT DEFAULT 0",
                 "ALTER TABLE stickers ADD COLUMN IF NOT EXISTS media_type TEXT DEFAULT 'sticker'",
+                "ALTER TABLE stickers ADD COLUMN IF NOT EXISTS set_name TEXT",
                 "CREATE INDEX IF NOT EXISTS idx_messages_user_chat_id ON messages (user_id, chat_id, id DESC)",
                 "CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders (done, remind_at)",
                 "CREATE INDEX IF NOT EXISTS idx_msg_vectors_user ON message_vectors (user_id, message_id DESC)",
@@ -408,6 +410,7 @@ class MemoryStore:
                             tag TEXT NOT NULL,
                             file_id TEXT PRIMARY KEY,
                             media_type TEXT DEFAULT 'sticker',
+                            set_name TEXT,
                             added_by INTEGER,
                             created_at TEXT NOT NULL
                         );
@@ -461,6 +464,8 @@ class MemoryStore:
                 sticker_cols = self._sqlite_columns("stickers")
                 if "media_type" not in sticker_cols:
                     self._exec("ALTER TABLE stickers ADD COLUMN media_type TEXT DEFAULT 'sticker'")
+                if "set_name" not in sticker_cols:
+                    self._exec("ALTER TABLE stickers ADD COLUMN set_name TEXT")
 
                 self._exec(
                     "CREATE INDEX IF NOT EXISTS idx_messages_user_chat_id ON messages (user_id, chat_id, id DESC)"
@@ -957,50 +962,63 @@ class MemoryStore:
         file_id: str,
         added_by: int,
         media_type: str = "sticker",
+        set_name: str = "",
     ) -> None:
-        """Save a sticker or GIF animation file_id under a mood/expression tag."""
+        """Save a sticker or GIF animation file_id under a mood/expression tag and optional pack name."""
         clean_tag = tag.strip().lower()
         clean_type = media_type.strip().lower() if media_type else "sticker"
+        clean_set = (set_name or "").strip()[:120]
         if clean_type not in {"sticker", "animation"}:
             clean_type = "sticker"
         if not clean_tag or not file_id:
             return
         self._exec(
             """
-            INSERT INTO stickers (tag, file_id, media_type, added_by, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT (file_id) DO UPDATE SET tag = excluded.tag, media_type = excluded.media_type
+            INSERT INTO stickers (tag, file_id, media_type, set_name, added_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT (file_id) DO UPDATE SET
+                tag = excluded.tag,
+                media_type = excluded.media_type,
+                set_name = COALESCE(NULLIF(excluded.set_name, ''), stickers.set_name)
             """,
-            (clean_tag, file_id, clean_type, added_by, _utc_now()),
+            (clean_tag, file_id, clean_type, clean_set, added_by, _utc_now()),
         )
 
-    def batch_upsert_stickers(self, items: list[tuple[str, str, int, str]]) -> None:
+    def batch_upsert_stickers(self, items: list[tuple[Any, ...]]) -> None:
         """Persist multiple sticker/GIF tag updates with fresh reconnect safety for Neon/PgBouncer."""
         if not items:
             return
         now = _utc_now()
-        cleaned: list[tuple[str, str, str, int, str]] = []
-        for tag, file_id, added_by, media_type in items:
-            ct = (tag or "").strip().lower()
-            cm = (media_type or "sticker").strip().lower()
+        cleaned: list[tuple[str, str, str, str, int, str]] = []
+        for entry in items:
+            tag = str(entry[0] or "")
+            file_id = str(entry[1] or "")
+            added_by = int(entry[2])
+            media_type = str(entry[3] or "sticker")
+            set_name = str(entry[4] or "").strip()[:120] if len(entry) > 4 else ""
+            ct = tag.strip().lower()
+            cm = media_type.strip().lower()
             if cm not in {"sticker", "animation"}:
                 cm = "sticker"
             if ct and file_id:
-                cleaned.append((ct, file_id, cm, int(added_by), now))
+                cleaned.append((ct, file_id, cm, set_name, added_by, now))
         if not cleaned:
             return
         if self.is_postgres:
             # One multi-row upsert avoids dozens of sequential unnamed prepared statements on PgBouncer
             for start in range(0, len(cleaned), 25):
                 chunk = cleaned[start : start + 25]
-                placeholders = ", ".join("(%s, %s, %s, %s, %s)" for _ in chunk)
+                placeholders = ", ".join("(%s, %s, %s, %s, %s, %s)" for _ in chunk)
                 params: list[Any] = []
                 for row in chunk:
                     params.extend(row)
                 sql = (
-                    f"INSERT INTO stickers (tag, file_id, media_type, added_by, created_at) "
+                    f"INSERT INTO stickers (tag, file_id, media_type, set_name, added_by, created_at) "
                     f"VALUES {placeholders} "
-                    f"ON CONFLICT (file_id) DO UPDATE SET tag = EXCLUDED.tag, media_type = EXCLUDED.media_type"
+                    f"ON CONFLICT (file_id) DO UPDATE SET "
+                    f"tag = EXCLUDED.tag, "
+                    f"media_type = EXCLUDED.media_type, "
+                    f"set_name = COALESCE(NULLIF(EXCLUDED.set_name, ''), stickers.set_name)"
                 )
                 with self._lock:
                     for attempt in range(3):
@@ -1022,9 +1040,12 @@ class MemoryStore:
             with self._conn:
                 self._conn.executemany(
                     """
-                    INSERT INTO stickers (tag, file_id, media_type, added_by, created_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT (file_id) DO UPDATE SET tag = excluded.tag, media_type = excluded.media_type
+                    INSERT INTO stickers (tag, file_id, media_type, set_name, added_by, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (file_id) DO UPDATE SET
+                        tag = excluded.tag,
+                        media_type = excluded.media_type,
+                        set_name = COALESCE(NULLIF(excluded.set_name, ''), stickers.set_name)
                     """,
                     cleaned,
                 )
@@ -1058,6 +1079,75 @@ class MemoryStore:
                 self._exec("DELETE FROM stickers WHERE tag = ?", (clean_tag,))
             return count
 
+    def delete_stickers_by_pack(self, set_name: str) -> int:
+        """Delete all saved stickers belonging to a Telegram sticker pack name."""
+        clean_set = (set_name or "").strip()
+        if not clean_set:
+            return 0
+        with self._lock:
+            row = self._fetchone(
+                "SELECT COUNT(*) AS cnt FROM stickers WHERE LOWER(COALESCE(set_name, '')) = LOWER(?)",
+                (clean_set,),
+            )
+            count = int(row["cnt"]) if row else 0
+            if count > 0:
+                self._exec(
+                    "DELETE FROM stickers WHERE LOWER(COALESCE(set_name, '')) = LOWER(?)",
+                    (clean_set,),
+                )
+            return count
+
+    def delete_stickers_by_file_ids(self, file_ids: list[str]) -> int:
+        """Delete saved stickers/GIFs matching any of the supplied Telegram file_ids."""
+        cleaned = [fid for fid in dict.fromkeys(file_ids) if fid]
+        if not cleaned:
+            return 0
+        deleted = 0
+        with self._lock:
+            for start in range(0, len(cleaned), 50):
+                chunk = cleaned[start : start + 50]
+                placeholders = ", ".join("?" for _ in chunk)
+                row = self._fetchone(
+                    f"SELECT COUNT(*) AS cnt FROM stickers WHERE file_id IN ({placeholders})",
+                    tuple(chunk),
+                )
+                cnt = int(row["cnt"]) if row else 0
+                if cnt > 0:
+                    self._exec(
+                        f"DELETE FROM stickers WHERE file_id IN ({placeholders})",
+                        tuple(chunk),
+                    )
+                    deleted += cnt
+        return deleted
+
+    def delete_sticker_by_file_id(self, file_id: str) -> bool:
+        """Delete a single saved sticker or GIF by file_id."""
+        if not file_id:
+            return False
+        return self.delete_stickers_by_file_ids([file_id]) > 0
+
+    def delete_all_stickers(self) -> int:
+        """Delete ALL saved stickers and GIFs from the database and return count removed."""
+        with self._lock:
+            row = self._fetchone("SELECT COUNT(*) AS cnt FROM stickers")
+            count = int(row["cnt"]) if row else 0
+            if count > 0:
+                self._exec("DELETE FROM stickers")
+            return count
+
+    def list_sticker_packs(self) -> list[dict[str, Any]]:
+        """List saved sticker packs with counts (excluding unnamed single stickers/GIFs)."""
+        rows = self._fetchall(
+            """
+            SELECT set_name, COUNT(*) AS cnt
+            FROM stickers
+            WHERE set_name IS NOT NULL AND TRIM(set_name) != ''
+            GROUP BY set_name
+            ORDER BY set_name ASC
+            """
+        )
+        return [{"set_name": str(r["set_name"]), "count": int(r["cnt"])} for r in rows]
+
     def list_sticker_tags(self) -> dict[str, int]:
         """Return counts of saved stickers per tag."""
         rows = self._fetchall("SELECT tag, COUNT(*) AS cnt FROM stickers GROUP BY tag ORDER BY tag ASC")
@@ -1066,13 +1156,15 @@ class MemoryStore:
     def list_all_stickers(self) -> list[dict[str, str]]:
         """Return all saved stickers/GIFs for batch visual re-tagging."""
         rows = self._fetchall(
-            "SELECT file_id, tag, COALESCE(media_type, 'sticker') AS media_type FROM stickers ORDER BY created_at ASC"
+            "SELECT file_id, tag, COALESCE(media_type, 'sticker') AS media_type, COALESCE(set_name, '') AS set_name "
+            "FROM stickers ORDER BY created_at ASC"
         )
         return [
             {
                 "file_id": str(r["file_id"]),
                 "tag": str(r["tag"]),
                 "media_type": str(r.get("media_type") or "sticker"),
+                "set_name": str(r.get("set_name") or ""),
             }
             for r in rows
         ]
