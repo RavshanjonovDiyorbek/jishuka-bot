@@ -96,6 +96,41 @@ _URGENT_MEMORY_CUES: tuple[str, ...] = (
 )
 
 
+_MOOD_FALLBACK_STICKER: dict[str, tuple[str, ...]] = {
+    "playful": ("tease", "laugh", "cool"),
+    "warm": ("hug", "love", "blush"),
+    "flirty": ("love", "blush", "tease"),
+    "confident": ("cool", "tease", "laugh"),
+    "battle": ("cool", "shock", "angry"),
+    "annoyed": ("angry", "jealous", "sad"),
+}
+
+_STICKER_REQUEST_RE = re.compile(
+    r"\b(?:stik+er|stick+er|gif|animatsiya)\b",
+    re.IGNORECASE,
+)
+_SEND_ACTION_RE = re.compile(
+    r"\b(?:tash\w*|taw\w*|yubor\w*|ber\w*|ko'rsat\w*|korsat\w*|bitta\w*|send)\b",
+    re.IGNORECASE,
+)
+
+
+def is_explicit_sticker_request(text: str) -> bool:
+    """Return True when the user explicitly asks Jishuka to send a sticker or GIF."""
+    if not text:
+        return False
+    return bool(_STICKER_REQUEST_RE.search(text) and _SEND_ACTION_RE.search(text))
+
+
+def _pick_mood_sticker_tag(mood: str, available_tags: set[str]) -> str | None:
+    if not available_tags:
+        return None
+    for candidate in _MOOD_FALLBACK_STICKER.get(mood, ("tease", "laugh", "love")):
+        if candidate in available_tags:
+            return candidate
+    return sorted(available_tags)[0]
+
+
 @dataclass
 class ReplyResult:
     """Thread-safe structured output of a single conversation turn."""
@@ -113,6 +148,7 @@ class ReplyResult:
     user_name: str = "Do'stim"
     message_count: int = 0
     should_refresh_memory: bool = False
+    user_asked_sticker: bool = False
 
     def __post_init__(self) -> None:
         if not self.bubbles and self.text:
@@ -729,7 +765,10 @@ class JishukaEngine:
                 visible_text = dedupe_opener(sanitize_uzbek_reply(str(parsed["text"])), recent_bot)
                 voice_script = sanitize_uzbek_reply(str(parsed["voice_script"]))
                 reaction = parsed["reaction"]
+                asked_sticker = is_explicit_sticker_request(text)
                 sticker_tag = resolve_saved_sticker_tag(parsed["sticker_tag"] or "", set(sticker_tags))
+                if asked_sticker and not sticker_tag:
+                    sticker_tag = _pick_mood_sticker_tag(final_mood, set(sticker_tags))
                 if final_mood == "annoyed" and reaction in {"🤣", "😂", "😁", "🥰", "😍"}:
                     reaction = "🤨"
                 cleaned_bubbles = [
@@ -780,6 +819,7 @@ class JishukaEngine:
                     user_name=display_name,
                     message_count=next_count,
                     should_refresh_memory=self.needs_memory_refresh(text, next_count),
+                    user_asked_sticker=asked_sticker,
                 )
 
             # Gemini active mode: do NOT fall back to unrelated TF-IDF templates on transient API failure
@@ -1114,6 +1154,7 @@ class JishukaEngine:
         final_mood = new_mood
         reaction: str | None = None
         sticker_tag: str | None = None
+        asked_sticker = False
         bubbles: list[str] = []
         media_note: str | None = None
         media_failed = raw_reply is None
@@ -1132,7 +1173,10 @@ class JishukaEngine:
             reaction = parsed["reaction"]
             if final_mood == "annoyed" and reaction in {"🤣", "😂", "😁", "🥰", "😍"}:
                 reaction = "🤨"
+            asked_sticker = is_explicit_sticker_request(caption)
             sticker_tag = resolve_saved_sticker_tag(parsed["sticker_tag"] or "", set(sticker_tags))
+            if asked_sticker and not sticker_tag:
+                sticker_tag = _pick_mood_sticker_tag(final_mood, set(sticker_tags))
             bubbles = [sanitize_uzbek_reply(b) for b in parsed["bubbles"] if sanitize_uzbek_reply(b)]
             if bubbles:
                 bubbles[0] = dedupe_opener(bubbles[0], recent_bot)
@@ -1204,6 +1248,7 @@ class JishukaEngine:
             user_name=display_name,
             message_count=next_count,
             should_refresh_memory=self.needs_memory_refresh(caption or media_note or "", next_count),
+            user_asked_sticker=asked_sticker,
         )
 
     def reply_media(

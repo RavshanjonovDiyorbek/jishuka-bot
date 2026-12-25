@@ -708,7 +708,8 @@ async def main() -> None:
         bg_uid = eff_user_id or (message.from_user.id if message.from_user else None)
         sent_sticker_now = False
         st_cool = sticker_cooldown_by_chat.get(chat_id, 0)
-        if result.sticker_tag and st_cool == 0:
+        can_send_sticker = bool(result.sticker_tag) and (result.user_asked_sticker or st_cool == 0)
+        if can_send_sticker and result.sticker_tag:
             sticker_item = await asyncio.to_thread(engine.get_random_sticker_item, result.sticker_tag)
             if sticker_item:
                 with suppress(Exception):
@@ -734,7 +735,8 @@ async def main() -> None:
                                 mtype,
                             )
                         )
-        sticker_cooldown_by_chat[chat_id] = 3 if sent_sticker_now else max(0, st_cool - 1)
+        # Human pacing: explicit requests bypass cooldown; spontaneous sends only rest 1 reply (no spam, no robotic 3-turn lock)
+        sticker_cooldown_by_chat[chat_id] = 1 if sent_sticker_now else max(0, st_cool - 1)
         _mark_bot_active(message)
 
         # Run deep memory extraction strictly AFTER reply delivery so TTS never competes for CPU/API

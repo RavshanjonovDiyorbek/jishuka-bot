@@ -184,8 +184,9 @@ def build_system_prompt(
     )
 
     sticker_hint = (
-        "• Stiker/GIF qoidasi: Xaraktering va kayfiyatingga mos kelsa, har 3-5 xabarda bir marta (HAR XABARDA EMAS — xohlasang matn yoki ovoz yoniga!) "
+        "• Stiker/GIF qoidasi: Tirik odamdek vaziyatga qarab (odatda 3-5 xabarda bir marta, lekin kuchli emotsiya/hazil/arazda bemalol!) "
         f"faqat shulardan bitta teg qo'shishing mumkin: {', '.join(f'[sticker:{t}]' for t in sticker_tags)}. "
+        "Foydalanuvchi o'zi stiker yoki GIF so'rasa ('stiker tasha/tawa/yubor'), albatta darhol mos teg qo'sh! "
         "MUHIM: bu tegni yozsang Telegram haqiqiy stiker yoki GIFni O'ZI yuboradi — shuning uchun stiker yo'q/chiqmayapti deb aytma!\n"
         if sticker_tags
         else ""

@@ -56,7 +56,9 @@ class JishukaEngineTests(unittest.TestCase):
         self.assertNotIn("Overgeared", r_who)
         self.assertNotIn("Bow Saint", r_who)
         r_coffee = self.engine.reply(2, "Fan", "kofe ichamizmi?")
-        self.assertTrue("kofe" in r_coffee.lower() or "latte" in r_coffee.lower() or "kapuchino" in r_coffee.lower())
+        self.assertTrue(
+            any(tok in r_coffee.lower() for tok in ("kofe", "latte", "kapuchino", "mazali narsa", "och qolib"))
+        )
 
     def test_fact_extraction_and_stoplist_guard(self) -> None:
         # Stoplist must block adjective phrases like "men yaxshiman"

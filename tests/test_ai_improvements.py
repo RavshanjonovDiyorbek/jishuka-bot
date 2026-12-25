@@ -346,6 +346,21 @@ class AIImprovementsTests(unittest.TestCase):
         self.assertIn("o'zi yuboradi", prompt.lower())
         self.assertIn("apostrofni so'zga yopishtirib", prompt.lower())
 
+        # Explicit sticker request ('ha stiker tawa') sets user_asked_sticker and picks a mood fallback if LLM forgot [sticker:...]
+        from ai_engine.engine import is_explicit_sticker_request
+
+        self.assertTrue(is_explicit_sticker_request("ha stiker tawa"))
+        self.assertTrue(is_explicit_sticker_request("bitta gif yuborchi"))
+        self.assertFalse(is_explicit_sticker_request("salom qalesan"))
+        self.engine.add_sticker("tease", "fid_tease_1", 1, media_type="animation")
+        stub_st = MagicMock()
+        stub_st.model = "gemini-3.5-flash-lite"
+        stub_st.generate_reply.return_value = "[mood:playful] Mana, ushla!"
+        self.engine.gemini = stub_st
+        res_st = self.engine.reply_rich(57, "Diyor", "ha stiker tawa", chat_id=57)
+        self.assertTrue(res_st.user_asked_sticker)
+        self.assertEqual(res_st.sticker_tag, "tease")
+
         # 2. guard fixes 'qo 'yib', 'uzing', echoed 'sho'xvorstansan', and removes laughing emojis on scolding replies
         cleaned = sanitize_uzbek_reply("Gapingni qara! Uzing sho'xvorstansan-a, qo 'yib so'kinishga o'tma! 🤣")
         self.assertIn("o'zing", cleaned.lower())
