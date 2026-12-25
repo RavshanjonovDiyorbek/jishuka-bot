@@ -361,6 +361,64 @@ class AIImprovementsTests(unittest.TestCase):
         self.assertTrue(res_st.user_asked_sticker)
         self.assertEqual(res_st.sticker_tag, "tease")
 
+    def test_sticker_pack_vision_grid_and_parser(self) -> None:
+        import subprocess
+        import imageio_ffmpeg
+        from ai_engine.sticker_ai import build_sticker_grid_jpeg, parse_grid_classification
+
+        # Parse Vision grid output with synonyms and bounds guard
+        parsed = parse_grid_classification("1:laugh|kulmoqda\n2:mad\n3:shock\n99:love\n0:sad", count=3)
+        self.assertEqual(parsed, {1: "laugh", 2: "angry", 3: "shock"})
+
+        # Build a real 4-tile JPEG grid via ffmpeg from tiny synthetic PNGs
+        ff = imageio_ffmpeg.get_ffmpeg_exe()
+        tiles: list[bytes] = []
+        for color in ("red", "green", "blue", "yellow"):
+            proc = subprocess.run(
+                [ff, "-y", "-f", "lavfi", "-i", f"color=c={color}:s=128x128", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1"],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0)
+            tiles.append(proc.stdout)
+
+        grid = build_sticker_grid_jpeg(tiles, cols=2)
+        self.assertIsNotNone(grid)
+        assert grid is not None
+        self.assertTrue(grid.startswith(b"\xff\xd8"))
+        self.assertGreater(len(grid), 1000)
+
+        # classify_sticker_pack_vision batches in chunks of 12 and falls back to emoji on missing items
+        items = [(i, tiles[i % 4], "😊") for i in range(14)] + [(14, None, "😂")]
+        captured_calls: list[int] = []
+
+        stub = MagicMock()
+        stub.model = "gemini-3.5-flash-lite"
+
+        def fake_gen(sys_p, hist, user_p, media_bytes=None, media_mime=None, **kwargs):
+            self.assertEqual(media_mime, "image/jpeg")
+            if "jami 12 ta" in user_p:
+                captured_calls.append(12)
+                return "\n".join(f"{k}:angry" if k % 2 == 0 else f"{k}:laugh" for k in range(1, 13))
+            captured_calls.append(2)
+            return "1:shock"
+
+        stub.generate_reply.side_effect = fake_gen
+        self.engine.gemini = stub
+        assigned = self.engine.classify_sticker_pack_vision("Test Pack", items)
+        self.assertEqual(captured_calls, [12, 2])
+        self.assertEqual(assigned[0], "laugh")
+        self.assertEqual(assigned[1], "angry")
+        self.assertEqual(assigned[12], "shock")
+        self.assertEqual(assigned[13], "blush")  # omitted by Vision -> emoji 😊 fallback
+        self.assertEqual(assigned[14], "laugh")  # no bytes -> emoji 😂 fallback
+
+        # list_all_stickers returns saved rows
+        self.engine.add_sticker("blush", "fid_a", 1, "sticker")
+        all_rows = self.engine.list_all_stickers()
+        self.assertEqual(all_rows, [{"file_id": "fid_a", "tag": "blush", "media_type": "sticker"}])
+
         # 2. guard fixes 'qo 'yib', 'uzing', echoed 'sho'xvorstansan', and removes laughing emojis on scolding replies
         cleaned = sanitize_uzbek_reply("Gapingni qara! Uzing sho'xvorstansan-a, qo 'yib so'kinishga o'tma! 🤣")
         self.assertIn("o'zing", cleaned.lower())

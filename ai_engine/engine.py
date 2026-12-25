@@ -26,8 +26,10 @@ from ai_engine.nlp import TfidfIndex, analyze_sentiment, extract_facts, normaliz
 from ai_engine.sticker_ai import (
     STICKER_TAGS,
     STICKER_TAG_LABELS,
+    build_sticker_grid_jpeg,
     classify_sticker_emoji,
     normalize_sticker_tag,
+    parse_grid_classification,
     resolve_saved_sticker_tag,
 )
 from ai_engine.web_tools import (
@@ -1608,6 +1610,78 @@ class JishukaEngine:
     def list_sticker_tags(self) -> dict[str, int]:
         """Return sticker counts per tag."""
         return self.memory.list_sticker_tags()
+
+    def list_all_stickers(self) -> list[dict[str, str]]:
+        """Return all saved sticker/GIF rows for batch visual re-tagging."""
+        return self.memory.list_all_stickers()
+
+    def classify_sticker_pack_vision(
+        self,
+        pack_title: str,
+        items: list[tuple[int, bytes | None, str]],
+        chunk_size: int = 12,
+    ) -> dict[int, str]:
+        """Visually classify every sticker in a pack using batched 4xN contact-sheet grids.
+
+        Each item is (original_index, image_or_video_bytes, telegram_emoji).
+        Uses only ~1 Vision API request per 12 stickers and falls back to emoji mapping on gaps.
+        """
+        assigned: dict[int, str] = {}
+        with_media = [(idx, raw, emo) for idx, raw, emo in items if raw]
+        allowed = ", ".join(STICKER_TAGS)
+        safe_chunk = max(1, min(int(chunk_size), 12))
+
+        if with_media and self._has_active_llm():
+            for start in range(0, len(with_media), safe_chunk):
+                chunk = with_media[start : start + safe_chunk]
+                cols = min(4, len(chunk))
+                rows = (len(chunk) + cols - 1) // cols
+                grid_bytes = build_sticker_grid_jpeg([raw for _, raw, _ in chunk if raw], cols=cols)
+                if not grid_bytes:
+                    continue
+
+                layout_lines = []
+                for pos in range(len(chunk)):
+                    r = (pos // cols) + 1
+                    c = (pos % cols) + 1
+                    layout_lines.append(f"{pos + 1}=row{r}-col{c}")
+                layout_hint = ", ".join(layout_lines)
+
+                sys_p = (
+                    "Sen Telegram stiker/GIF kayfiyatini RASMDAGI haqiqiy yuz ifodasi va hissiyotiga qarab ajratuvchi mutaxassissan.\n"
+                    f"Ruxsat etilgan teglar: {allowed}\n"
+                    "Har bir katak uchun FAQAT `raqam:teg` formatida alohida qator yoz (qo'shimcha gap yozma)."
+                )
+                user_p = (
+                    f"To'plam: {pack_title or 'Stiker to‘plami'}. "
+                    f"Rasmda jami {len(chunk)} ta alohida stiker ({rows} qator x {cols} ustun) chapdan o'ngga, yuqoridan pastga joylangan: {layout_hint}.\n"
+                    "DIQQAT: Har bir stikerning HAQIQIY yuz ifodasi, ko'zi, og'zi, qo'l harakati, yig'isi, jahli, uyalishi, kulgisi yoki yurakchalariga qarab eng mos tegni tanla.\n"
+                    f"1 dan {len(chunk)} gacha barcha raqamlarga javob ber."
+                )
+                raw_reply, _ = self._llm_generate_reply(
+                    sys_p, [], user_p, media_bytes=grid_bytes, media_mime="image/jpeg"
+                )
+                if raw_reply:
+                    parsed = parse_grid_classification(raw_reply, len(chunk))
+                    for pos_1based, tag in parsed.items():
+                        orig_idx = chunk[pos_1based - 1][0]
+                        assigned[orig_idx] = tag
+
+        # Fallback for any sticker without media bytes or omitted by Vision
+        unmapped_emojis: list[tuple[int, str]] = []
+        for idx, _, emo in items:
+            if idx in assigned:
+                continue
+            guess = classify_sticker_emoji(emo)
+            if guess:
+                assigned[idx] = guess
+            elif emo:
+                unmapped_emojis.append((idx, emo))
+
+        if unmapped_emojis and self._has_active_llm():
+            assigned.update(self.classify_sticker_pack_emojis(pack_title, unmapped_emojis))
+
+        return assigned
 
     def classify_sticker_media(
         self,

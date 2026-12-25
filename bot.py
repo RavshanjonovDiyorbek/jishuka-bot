@@ -712,8 +712,8 @@ async def main() -> None:
         if can_send_sticker and result.sticker_tag:
             sticker_item = await asyncio.to_thread(engine.get_random_sticker_item, result.sticker_tag)
             if sticker_item:
-                with suppress(Exception):
-                    mtype = str(sticker_item.get("media_type") or "sticker")
+                mtype = str(sticker_item.get("media_type") or "sticker")
+                try:
                     if mtype == "animation":
                         if is_group:
                             await message.reply_animation(sticker_item["file_id"])
@@ -735,6 +735,13 @@ async def main() -> None:
                                 mtype,
                             )
                         )
+                except Exception as err:
+                    logger.warning(
+                        "Sticker/GIF send failed (type=%s, tag=%s): %s",
+                        mtype,
+                        result.sticker_tag,
+                        err,
+                    )
         # Human pacing: explicit requests bypass cooldown; spontaneous sends only rest 1 reply (no spam, no robotic 3-turn lock)
         sticker_cooldown_by_chat[chat_id] = 1 if sent_sticker_now else max(0, st_cool - 1)
         _mark_bot_active(message)
@@ -1358,6 +1365,53 @@ async def main() -> None:
             parse_mode="Markdown",
         )
 
+    @dp.message(Command("retagstickers"))
+    async def cmd_retagstickers(message: Message) -> None:
+        if not await _check_access(message, engine) or not message.from_user:
+            return
+        rows = await asyncio.to_thread(engine.list_all_stickers)
+        if not rows:
+            await message.answer("Bazada hali saqlangan stiker/GIF yo'q.")
+            return
+        status_msg = await message.answer(
+            f"⏳ Bazadagi {len(rows)} ta stiker/GIF rasmi AI Vision orqali qayta tahlil qilinmoqda..."
+        )
+        sem = asyncio.Semaphore(6)
+
+        async def _dl_saved(idx: int, row: dict[str, str]) -> tuple[int, bytes | None, str]:
+            async with sem:
+                raw = await _download_tg_bytes(bot, row["file_id"], f"SavedSticker#{idx}")
+                return (idx, raw, "")
+
+        downloaded = await asyncio.gather(*(_dl_saved(i, r) for i, r in enumerate(rows)))
+        assigned = await asyncio.to_thread(
+            engine.classify_sticker_pack_vision,
+            "Mavjud stiker bazasi",
+            list(downloaded),
+        )
+        counts: dict[str, int] = {}
+        updated = 0
+        for i, row in enumerate(rows):
+            new_tag = assigned.get(i)
+            if not new_tag:
+                new_tag = row["tag"]
+            if new_tag != row["tag"]:
+                updated += 1
+            await asyncio.to_thread(
+                engine.add_sticker,
+                new_tag,
+                row["file_id"],
+                message.from_user.id,
+                row["media_type"],
+            )
+            counts[new_tag] = counts.get(new_tag, 0) + 1
+        summary = ", ".join(f"{k}: {v}" for k, v in sorted(counts.items()))
+        await status_msg.edit_text(
+            f"✅ Qayta tahlil tugadi!\n"
+            f"• Jami: {len(rows)} ta (o'zgardi: {updated} ta)\n"
+            f"• Yangi taqsimot: {summary}"
+        )
+
     @dp.message(Command("aimode"))
     async def cmd_aimode(message: Message) -> None:
         if not await _check_access(message, engine) or not message.from_user or not message.text:
@@ -1816,47 +1870,43 @@ async def main() -> None:
             )
             if tag == "__auto__":
                 if message.sticker.set_name:
-                    status_msg = await message.answer("⏳ Stiker to'plami yuklanmoqda va kayfiyatlari aniqlanmoqda...")
+                    status_msg = await message.answer(
+                        "⏳ Stiker to'plami yuklanmoqda va har bir stiker rasmi AI Vision orqali tahlil qilinmoqda..."
+                    )
                     try:
                         sticker_set = await bot.get_sticker_set(message.sticker.set_name)
                         stickers = sticker_set.stickers or []
-                        assigned: dict[int, str] = {}
-                        unmapped: list[tuple[int, str]] = []
-                        for idx, st in enumerate(stickers):
-                            guess = classify_sticker_emoji(st.emoji or "")
-                            if guess:
-                                assigned[idx] = guess
-                            else:
-                                unmapped.append((idx, st.emoji or ""))
-                        if unmapped:
-                            if len(unmapped) == 1 and stickers[unmapped[0][0]].file_id == message.sticker.file_id:
-                                media_bytes, media_mime, _, _ = await _extract_message_media(bot, message)
-                                g_tag, _ = await asyncio.to_thread(
-                                    engine.classify_sticker_media,
-                                    media_bytes,
-                                    media_mime,
-                                    message.sticker.emoji or "",
-                                    sticker_set.title or "",
-                                    False,
-                                )
-                                assigned[unmapped[0][0]] = g_tag
-                            else:
-                                batch_map = await asyncio.to_thread(
-                                    engine.classify_sticker_pack_emojis,
-                                    sticker_set.title or message.sticker.set_name,
-                                    unmapped,
-                                )
-                                assigned.update(batch_map)
+                        sem = asyncio.Semaphore(6)
+
+                        async def _dl_pack_item(idx: int, st_obj: Any) -> tuple[int, bytes | None, str]:
+                            async with sem:
+                                thumb = getattr(st_obj, "thumbnail", None) or getattr(st_obj, "thumb", None)
+                                raw: bytes | None = None
+                                if thumb is not None:
+                                    raw = await _download_tg_bytes(bot, thumb, f"PackThumb#{idx}")
+                                if not raw and not getattr(st_obj, "is_animated", False):
+                                    if (getattr(st_obj, "file_size", 0) or 0) <= 2 * 1024 * 1024:
+                                        raw = await _download_tg_bytes(bot, st_obj, f"PackSticker#{idx}")
+                                return (idx, raw, st_obj.emoji or "")
+
+                        downloaded = await asyncio.gather(
+                            *(_dl_pack_item(i, st) for i, st in enumerate(stickers))
+                        )
+                        assigned = await asyncio.to_thread(
+                            engine.classify_sticker_pack_vision,
+                            sticker_set.title or message.sticker.set_name,
+                            list(downloaded),
+                        )
                         counts: dict[str, int] = {}
                         for idx, st in enumerate(stickers):
-                            st_tag = assigned.get(idx, "tease")
+                            st_tag = assigned.get(idx) or classify_sticker_emoji(st.emoji or "") or "tease"
                             await asyncio.to_thread(
                                 engine.add_sticker, st_tag, st.file_id, message.from_user.id, "sticker"
                             )
                             counts[st_tag] = counts.get(st_tag, 0) + 1
                         summary = ", ".join(f"{k}: {v}" for k, v in sorted(counts.items()))
                         await status_msg.edit_text(
-                            f"✅ To'plam saqlandi: {sticker_set.title}\n"
+                            f"✅ To'plam rasmlari tahlil qilinib saqlandi: {sticker_set.title}\n"
                             f"• Jami: {len(stickers)} ta stiker\n"
                             f"• Taqsimot: {summary}\n\n"
                             "Yana stiker/GIF tashlashingiz yoki tugatishingiz mumkin:",

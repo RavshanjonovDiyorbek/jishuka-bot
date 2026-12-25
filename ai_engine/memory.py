@@ -1008,6 +1008,20 @@ class MemoryStore:
         rows = self._fetchall("SELECT tag, COUNT(*) AS cnt FROM stickers GROUP BY tag ORDER BY tag ASC")
         return {str(r["tag"]): int(r["cnt"]) for r in rows}
 
+    def list_all_stickers(self) -> list[dict[str, str]]:
+        """Return all saved stickers/GIFs for batch visual re-tagging."""
+        rows = self._fetchall(
+            "SELECT file_id, tag, COALESCE(media_type, 'sticker') AS media_type FROM stickers ORDER BY created_at ASC"
+        )
+        return [
+            {
+                "file_id": str(r["file_id"]),
+                "tag": str(r["tag"]),
+                "media_type": str(r.get("media_type") or "sticker"),
+            }
+            for r in rows
+        ]
+
     def upsert_managed_channel(
         self,
         chat_id: int,
