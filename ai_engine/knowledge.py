@@ -138,6 +138,19 @@ INTENTS: dict[str, dict[str, object]] = {
             {"text": "Yaxshiman, rahmat! Ozgina charchagan bo'lsam ham kayfiyatim joyida 😄 O'zing qalaysan, {name}?"},
         ],
     },
+    "ask_my_name": {
+        "patterns": [
+            "mening ismim nima",
+            "mani ismim nima",
+            "ismim nima edi",
+            "ismimni bilasanmi",
+            "meni ismim nima",
+        ],
+        "responses": [
+            {"text": "Albatta esimdasan, isming {name}! 😊"},
+            {"text": "Qanday unutaman, {name}~ ❤️"},
+        ],
+    },
     "who_are_you": {
         "patterns": [
             "sen kimsan",

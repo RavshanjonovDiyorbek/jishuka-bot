@@ -31,9 +31,16 @@ _EMOJI_RE = re.compile(
     "]+",
     flags=re.UNICODE,
 )
-_APOSTROPHE_RE = re.compile(r"[’‘`ʻʹʼ´]")
-_ELONGATED_RE = re.compile(r"([a-zA-Zа-яА-Я])\1{2,}")
+_APOSTROPHE_RE = re.compile(r"[’‘`ʻʹʼ´′ˈ]")
+_ELONGATED_RE = re.compile(r"([a-zA-Zа-яА-ЯўқғҳЎҚҒҲ])\1{2,}", flags=re.IGNORECASE)
 _SPACE_RE = re.compile(r"\s+")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([,.;:!?])")
+_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+_LATIN_RE = re.compile(r"[A-Za-z]")
+_CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
+_UZ_CYR_CHARS_RE = re.compile(r"[ўқғҳЎҚҒҲ]")
+_LATIN_VOWELS = set("aeiouAEIOU")
+_ALL_VOWELS = set("aeiouAEIOUаэиоуўяёюеАЭИОУЎЯЁЮЕ")
 
 _UZ_ABBREVIATIONS: dict[str, str] = {
     "slm": "salom",
@@ -41,6 +48,266 @@ _UZ_ABBREVIATIONS: dict[str, str] = {
     "xop": "xo'p",
     "kn": "keyin",
 }
+
+_UZ_ONES = [
+    "",
+    "bir",
+    "ikki",
+    "uch",
+    "to'rt",
+    "besh",
+    "olti",
+    "yetti",
+    "sakkiz",
+    "to'qqiz",
+]
+_UZ_TENS = [
+    "",
+    "o'n",
+    "yigirma",
+    "o'ttiz",
+    "qirq",
+    "ellik",
+    "oltmish",
+    "yetmish",
+    "sakson",
+    "to'qson",
+]
+_UZ_SCALES = [
+    (1_000_000_000, "milliard"),
+    (1_000_000, "million"),
+    (1_000, "ming"),
+]
+
+_UZ_MONTHS_RE = (
+    r"yanvar|fevral|mart|aprel|may|iyun|iyul|avgust|"
+    r"sentabr|sentyabr|oktabr|oktyabr|noyabr|dekabr"
+)
+
+_UNIT_WORDS_CS: dict[str, str] = {
+    "GB": "gigabayt",
+    "MB": "megabayt",
+    "TB": "terabayt",
+    "KB": "kilobayt",
+    "GHz": "gigagers",
+    "MHz": "megagers",
+    "Hz": "gers",
+    "mAh": "milliamper-soat",
+    "W": "vatt",
+    "kg": "kilogramm",
+    "km": "kilometr",
+    "cm": "santimetr",
+    "mm": "millimetr",
+    "%": "foiz",
+}
+
+_UNIT_ATTACHED_RE = re.compile(
+    r"(?<!\w)(\d+(?:[.,]\d+)?)\s*(GHz|MHz|Hz|GB|MB|TB|KB|mAh|fps|FPS|Mbps|kg|km|cm|mm|W|%)(?!\w)"
+)
+
+_ABBR_RULES: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"(?<!\w)va\s+h\.\s*k\.(?=\s|$)", re.IGNORECASE), "va hokazo"),
+    (re.compile(r"(?<!\w)v\.\s*b\.(?=\s|$)", re.IGNORECASE), "va boshqalar"),
+    (re.compile(r"(?<!\w)v\.\s*h\.(?=\s|$)", re.IGNORECASE), "va hokazo"),
+    (re.compile(r"(?<!\w)sh\.\s*k\.(?=\s|$)", re.IGNORECASE), "shu kabilar"),
+    (re.compile(r"(?<!\w)h\.\s*k\.(?=\s|$)", re.IGNORECASE), "hokazo"),
+    (re.compile(r"(?<!\w)prof\.(?=\s|$)", re.IGNORECASE), "professor"),
+    (re.compile(r"(?<!\w)akad\.(?=\s|$)", re.IGNORECASE), "akademik"),
+    (re.compile(r"(?<!\w)mln\.(?=\s|$)", re.IGNORECASE), "million"),
+    (re.compile(r"(?<!\w)mlrd\.(?=\s|$)", re.IGNORECASE), "milliard"),
+    (re.compile(r"(?<!\w)tel\.(?=\s|$)", re.IGNORECASE), "telefon"),
+]
+
+_PROTECT_TOKEN_RE = re.compile(
+    r"https?://\S+|"
+    r"www\.\S+|"
+    r"\bt\.me/\S+|"
+    r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b|"
+    r"\bv\d+(?:\.\d+)+\b|"
+    r"\b\d+(?:\.\d+){2,}\b|"
+    r"\b(?:[A-Za-z0-9-]+\.)+(?:uz|com|org|net|me|io|ai|ru|vrm|vrma|py|js|ts|json|md|txt|pdf|mp3|mp4)\b",
+    re.IGNORECASE,
+)
+
+_EN_STOPWORDS = {
+    "the", "and", "you", "your", "is", "are", "was", "were", "have", "has",
+    "this", "that", "with", "for", "from", "what", "how", "hello", "please",
+    "thank", "thanks", "sure", "here", "can", "will", "would", "could",
+    "today", "help", "good", "great", "sorry", "doing", "about", "just",
+}
+
+_UZ_COMMON_WORDS = {
+    "salom", "assalomu", "alaykum", "yaxshi", "yaxshimisan", "jonim", "nima",
+    "qanday", "qayerda", "bilan", "uchun", "kerak", "bo'ldi", "bo'ladi", "bor",
+    "yo'q", "hozir", "men", "sen", "senga", "menga", "biz", "siz", "ham",
+    "lekin", "ammo", "chunki", "bugun", "ertaga", "kecha", "qalesan", "rahmat",
+    "mayli", "xo'p", "albatta", "ha", "qilyapsan", "ayt", "qil", "ber",
+}
+
+# Uzbek case/possessive/plural suffixes where an apostrophe before them is a separator, NOT glottal ъ
+_UZ_SUFFIX_AFTER_APOS_RE = re.compile(
+    r"([A-Za-zА-Яа-яЎҚҒҲўқғҳ]{3,})'(ning|ni|ga|ka|qa|da|dan|ta|tan|dagi|lar|larni|larga|larda|lardan|cha|lik|siz|mi)\b",
+    re.IGNORECASE,
+)
+
+# Only convert 'ts' -> 'ц' in genuine loanword patterns, NEVER in Uzbek verbs like ketsa, aytsa, o'tsa, ketsin
+_TS_LOANWORD_RE = re.compile(
+    r"ts(?=iya|ion|irk|ement|ikl|ex|ent|ess|in[ae]\b|ey\b)|(?<=abza)ts\b|(?<=shpri)ts\b|(?<=kvar)ts\b",
+    re.IGNORECASE,
+)
+
+# Multi-word & single-word English/tech/app/unit terms adapted to natural Uzbek Cyrillic phonetics
+_TECH_MULTI_PHONETIC: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bVS\s+Code\b", re.IGNORECASE), "Ви-Эс Код"),
+    (re.compile(r"\bVisual\s+Studio\b", re.IGNORECASE), "Вижуал Студио"),
+    (re.compile(r"\bGoogle\s+Search\b", re.IGNORECASE), "Гугл қидирув"),
+    (re.compile(r"\bEdge[\s-]TTS\b", re.IGNORECASE), "Эдж-Ти-Ти-Эс"),
+    (re.compile(r"\bFish\s+Audio\b", re.IGNORECASE), "Фиш Аудио"),
+    (re.compile(r"\bGemini\s+Live\b", re.IGNORECASE), "Жемини Лайв"),
+    (re.compile(r"\bWi[\s-]?Fi\b", re.IGNORECASE), "Вай-Фай"),
+    (re.compile(r"\bNode\.js\b", re.IGNORECASE), "Ноуд-Жей-Эс"),
+    (re.compile(r"\bC\+\+", re.IGNORECASE), "Си плюс-плюс"),
+    (re.compile(r"\bC#", re.IGNORECASE), "Си шарп"),
+]
+
+_TECH_WORD_PHONETIC_CI: dict[str, str] = {
+    "youtube": "Ютуб",
+    "chrome": "Хром",
+    "spotify": "Спотифай",
+    "google": "Гугл",
+    "windows": "Виндовс",
+    "telegram": "Телеграм",
+    "whatsapp": "Ватсап",
+    "instagram": "Инстаграм",
+    "tiktok": "ТикТок",
+    "discord": "Дискорд",
+    "facebook": "Фейсбук",
+    "netflix": "Нетфликс",
+    "chatgpt": "Чат-Жи-Пи-Ти",
+    "openai": "Опен-Эй-Ай",
+    "gemini": "Жемини",
+    "claude": "Клод",
+    "github": "Гитҳаб",
+    "excel": "Эксель",
+    "powerpoint": "Пауэрпоинт",
+    "photoshop": "Фотошоп",
+    "notion": "Ноушн",
+    "figma": "Фигма",
+    "steam": "Стим",
+    "minecraft": "Майнкрафт",
+    "android": "Андроид",
+    "iphone": "Айфон",
+    "ios": "Ай-О-Эс",
+    "macos": "Мак-О-Эс",
+    "linux": "Линукс",
+    "apple": "Эппл",
+    "microsoft": "Майкрософт",
+    "bluetooth": "Блутуз",
+    "python": "Пайтон",
+    "javascript": "Жаваскрипт",
+    "typescript": "Тайпскрипт",
+    "react": "Реакт",
+    "docker": "Докер",
+    "elevenlabs": "ИлевенЛабс",
+    "cpu": "процессор",
+    "gpu": "видеокарта",
+    "ssd": "Эс-Эс-Ди",
+    "hdd": "Эйч-Ди-Ди",
+    "fps": "Эф-Пи-Эс",
+    "usb": "Ю-Эс-Би",
+    "hdmi": "Эйч-Ди-Эм-Ай",
+    "vpn": "Ви-Пи-Эн",
+    "pdf": "Пи-Ди-Эф",
+    "api": "Эй-Пи-Ай",
+    "url": "Ю-Ар-Эл",
+    "html": "Эйч-Ти-Эм-Эл",
+    "css": "Си-Эс-Эс",
+    "json": "Жейсон",
+    "sql": "Эс-Кю-Эл",
+    "tts": "Ти-Ти-Эс",
+    "mp3": "Эм-Пи-уч",
+    "mp4": "Эм-Пи-тўрт",
+    "jpeg": "Жейпег",
+    "jpg": "Жейпег",
+    "png": "Пи-Эн-Жи",
+    "zip": "Зип",
+}
+
+_TECH_WORD_PHONETIC_CS: dict[str, str] = {
+    "AI": "Эй-Ай",
+    "RAM": "оператив хотира",
+    "GB": "гигабайт",
+    "MB": "мегабайт",
+    "KB": "килобайт",
+    "TB": "терабайт",
+    "GHz": "гигагерц",
+    "MHz": "мегагерц",
+    "Word": "Ворд",
+    "Git": "Гит",
+}
+
+_TECH_CI_RE = re.compile(
+    r"\b(" + "|".join(re.escape(k) for k in sorted(_TECH_WORD_PHONETIC_CI, key=len, reverse=True)) + r")(?:'(?=[A-Za-z]))?(?=\b|[a-z]{2,})",
+    re.IGNORECASE,
+)
+_TECH_CS_RE = re.compile(
+    r"\b(" + "|".join(re.escape(k) for k in sorted(_TECH_WORD_PHONETIC_CS, key=len, reverse=True)) + r")(?:'(?=[A-Za-z]))?(?=\b|[a-z]{2,})"
+)
+
+_TRIPLE_CYR_MAP: dict[str, str] = {
+    "Yo'": "Йў",
+    "YO'": "ЙЎ",
+    "yo'": "йў",
+    "yO'": "йЎ",
+    "S'h": "Сҳ",
+    "S'H": "СҲ",
+    "s'h": "сҳ",
+    "s'H": "сҲ",
+}
+
+_DIGRAPH_CYR_MAP: dict[str, str] = {
+    "O'": "Ў", "o'": "ў",
+    "G'": "Ғ", "g'": "ғ",
+    "Sh": "Ш", "SH": "Ш", "sh": "ш", "sH": "ш",
+    "Ch": "Ч", "CH": "Ч", "ch": "ч", "cH": "ч",
+    "Ph": "Ф", "PH": "Ф", "ph": "ф",
+    "Ck": "К", "CK": "К", "ck": "к",
+    "Ya": "Я", "YA": "Я", "ya": "я",
+    "Yo": "Ё", "YO": "Ё", "yo": "ё",
+    "Yu": "Ю", "YU": "Ю", "yu": "ю",
+    "Ye": "Е", "YE": "Е", "ye": "е",
+}
+
+_SINGLE_CYR_MAP: dict[str, str] = {
+    "a": "а", "A": "А",
+    "b": "б", "B": "Б",
+    "d": "д", "D": "Д",
+    "e": "е", "E": "Е",
+    "f": "ф", "F": "Ф",
+    "g": "г", "G": "Г",
+    "h": "ҳ", "H": "Ҳ",
+    "i": "и", "I": "И",
+    "j": "ж", "J": "Ж",
+    "k": "к", "K": "К",
+    "l": "л", "L": "Л",
+    "m": "м", "M": "М",
+    "n": "н", "N": "Н",
+    "o": "о", "O": "О",
+    "p": "п", "P": "П",
+    "q": "қ", "Q": "Қ",
+    "r": "р", "R": "Р",
+    "s": "с", "S": "С",
+    "t": "т", "T": "Т",
+    "u": "у", "U": "У",
+    "v": "в", "V": "В",
+    "w": "в", "W": "В",
+    "x": "х", "X": "Х",
+    "y": "й", "Y": "Й",
+    "z": "з", "Z": "З",
+}
+
+# Cache (working_model_id, supports_language_code) keyed by API key prefix
+_ELEVENLABS_MODEL_CACHE: dict[str, tuple[str, bool]] = {}
 
 
 def _case_repl(replacement: str):
@@ -133,63 +400,17 @@ MOOD_VOICE_SETTINGS: dict[str, dict[str, Any]] = {
 _MODEL_FALLBACK_CHAIN = ("eleven_v4", "eleven_v4_turbo", "eleven_v3", "eleven_flash_v2_5", "eleven_multilingual_v2")
 _TAGS_UNSUPPORTED_MODELS = {"eleven_flash_v2_5", "eleven_multilingual_v2"}
 
-_MULTI_MAP: list[tuple[str, str]] = [
-    ("Yo'", "Йў"),
-    ("YO'", "ЙЎ"),
-    ("yo'", "йў"),
-    ("O'", "Ў"),
-    ("o'", "ў"),
-    ("G'", "Ғ"),
-    ("g'", "ғ"),
-    ("Sh", "Ш"),
-    ("SH", "Ш"),
-    ("sh", "ш"),
-    ("Ch", "Ч"),
-    ("CH", "Ч"),
-    ("ch", "ч"),
-    ("Ya", "Я"),
-    ("YA", "Я"),
-    ("ya", "я"),
-    ("Yo", "Ё"),
-    ("YO", "Ё"),
-    ("yo", "ё"),
-    ("Yu", "Ю"),
-    ("YU", "Ю"),
-    ("yu", "ю"),
-    ("Ye", "Е"),
-    ("YE", "Е"),
-    ("ye", "е"),
-    ("Ts", "Ц"),
-    ("TS", "Ц"),
-    ("ts", "ц"),
+_CYR_LOANWORD_FIXES: list[tuple[re.Pattern[str], Any]] = [
+    (re.compile(r"\bkompyuter", re.IGNORECASE), _case_repl("компьютер")),
+    (re.compile(r"\bobyekt", re.IGNORECASE), _case_repl("объект")),
+    (re.compile(r"\bsubyekt", re.IGNORECASE), _case_repl("субъект")),
+    (re.compile(r"\bsentabr\b", re.IGNORECASE), _case_repl("сентябрь")),
+    (re.compile(r"\boktabr\b", re.IGNORECASE), _case_repl("октябрь")),
+    (re.compile(r"\bnoyabr\b", re.IGNORECASE), _case_repl("ноябрь")),
+    (re.compile(r"\bdekabr\b", re.IGNORECASE), _case_repl("декабрь")),
+    (re.compile(r"\bfevral\b", re.IGNORECASE), _case_repl("февраль")),
+    (re.compile(r"\baprel\b", re.IGNORECASE), _case_repl("апрель")),
 ]
-
-_SINGLE_MAP: dict[str, str] = {
-    "a": "а", "A": "А",
-    "b": "б", "B": "Б",
-    "d": "д", "D": "Д",
-    "e": "е", "E": "Е",
-    "f": "ф", "F": "Ф",
-    "g": "г", "G": "Г",
-    "h": "ҳ", "H": "Ҳ",
-    "i": "и", "I": "И",
-    "j": "ж", "J": "Ж",
-    "k": "к", "K": "К",
-    "l": "л", "L": "Л",
-    "m": "м", "M": "М",
-    "n": "н", "N": "Н",
-    "o": "о", "O": "О",
-    "p": "п", "P": "П",
-    "q": "қ", "Q": "Қ",
-    "r": "р", "R": "Р",
-    "s": "с", "S": "С",
-    "t": "т", "T": "Т",
-    "u": "у", "U": "У",
-    "v": "в", "V": "В",
-    "x": "х", "X": "Х",
-    "y": "й", "Y": "Й",
-    "z": "з", "Z": "З",
-}
 
 GEMINI_VOICES: list[tuple[str, str]] = [
     ("Aoede", "Tiniq, xotirjam va tabiiy qiz ovozi"),
@@ -273,26 +494,411 @@ def _apply_lore_phonetics(text: str) -> str:
     return text
 
 
-def _latin_to_cyrillic_uz(text: str) -> str:
-    """Convert Uzbek Latin text to Uzbek Cyrillic for unambiguous ElevenLabs TTS pronunciation."""
-    text = _APOSTROPHE_RE.sub("'", text)
-    text = re.sub(r"\bE", "Э", text)
-    text = re.sub(r"\be", "э", text)
+def detect_speech_language(text: str) -> str:
+    """Detect primary language of text: 'ja', 'ru', 'uz_cyr', 'en', or 'uz'."""
+    if not text:
+        return "uz"
+    kana_count = len(_KANA_RE.findall(text))
+    if kana_count >= 3:
+        return "ja"
 
-    for lat, cyr in _MULTI_MAP:
-        text = text.replace(lat, cyr)
+    lat_count = len(_LATIN_RE.findall(text))
+    cyr_count = len(_CYRILLIC_RE.findall(text))
+    if cyr_count > lat_count and cyr_count >= 3:
+        if _UZ_CYR_CHARS_RE.search(text):
+            return "uz_cyr"
+        return "ru"
+
+    if lat_count >= 3:
+        norm = _APOSTROPHE_RE.sub("'", text.lower())
+        tokens = re.findall(r"[a-z']+", norm)
+        uz_markers = 0
+        en_hits = 0
+        if "o'" in norm or "g'" in norm or "q" in norm:
+            uz_markers += 1
+        for tok in tokens:
+            if tok in _UZ_COMMON_WORDS:
+                uz_markers += 1
+            elif tok.endswith(("man", "san", "miz", "siz", "lar", "ning", "dan", "dagi", "yapman", "yapsan")):
+                if len(tok) >= 5:
+                    uz_markers += 1
+            if tok in _EN_STOPWORDS:
+                en_hits += 1
+        if en_hits >= 2 and uz_markers == 0:
+            return "en"
+
+    return "uz"
+
+
+def uzbek_int_to_words(n: int) -> str:
+    """Convert a non-negative integer to natural Uzbek Latin words."""
+    if n < 0:
+        return f"minus {uzbek_int_to_words(-n)}"
+    if n == 0:
+        return "nol"
+
+    def _under_1000(num: int) -> str:
+        parts: list[str] = []
+        hundreds, rem = divmod(num, 100)
+        if hundreds:
+            if hundreds == 1 and n == 100:
+                parts.append("yuz")
+            elif hundreds == 1:
+                parts.append("bir yuz")
+            else:
+                parts.append(f"{_UZ_ONES[hundreds]} yuz")
+        tens, ones = divmod(rem, 10)
+        if tens:
+            parts.append(_UZ_TENS[tens])
+        if ones:
+            parts.append(_UZ_ONES[ones])
+        return " ".join(parts)
+
+    parts: list[str] = []
+    rem = n
+    for scale_val, scale_name in _UZ_SCALES:
+        chunk, rem = divmod(rem, scale_val)
+        if chunk:
+            if scale_val == 1_000 and chunk == 1 and n == 1_000:
+                parts.append(scale_name)
+            else:
+                parts.append(f"{_under_1000(chunk)} {scale_name}")
+    if rem:
+        parts.append(_under_1000(rem))
+    return " ".join(parts)
+
+
+def uzbek_ordinal_to_words(n: int) -> str:
+    """Convert an integer to Uzbek ordinal words (e.g. 1 -> birinchi, 2 -> ikkinchi)."""
+    base = uzbek_int_to_words(n)
+    parts = base.split()
+    if not parts:
+        return base
+    last = parts[-1]
+    if last.endswith(("a", "i", "o", "u", "e", "o'")):
+        parts[-1] = f"{last}nchi"
+    else:
+        parts[-1] = f"{last}inchi"
+    return " ".join(parts)
+
+
+def uzbek_count_to_words(n: int) -> str:
+    """Convert an integer with Uzbek counting suffix (1 -> bitta, 21 -> yigirma bitta, 5 -> beshta)."""
+    parts = uzbek_int_to_words(n).split()
+    if not parts:
+        return ""
+    if parts[-1] == "bir":
+        parts[-1] = "bitta"
+    else:
+        parts[-1] = f"{parts[-1]}ta"
+    return " ".join(parts)
+
+
+def expand_uzbek_abbreviations(text: str) -> str:
+    """Expand common Uzbek abbreviations while preserving sentence-ending periods."""
+    out = text
+    for pat, repl in _ABBR_RULES:
+        def _repl(m: re.Match[str], _r: str = repl, _src: str = out) -> str:
+            end_pos = m.end()
+            after = _src[end_pos:]
+            if not after.strip() or re.match(r"^\s+[A-ZА-ЯЎҚҒҲ]", after):
+                return f"{_r}."
+            return _r
+
+        out = pat.sub(_repl, out)
+    return out
+
+
+def _decimal_to_uzbek(int_str: str, frac_str: str) -> str:
+    int_words = uzbek_int_to_words(int(int_str))
+    leading_zeros = len(frac_str) - len(frac_str.lstrip("0"))
+    frac_rem = frac_str.lstrip("0")
+    frac_parts = ["nol"] * leading_zeros
+    if frac_rem:
+        frac_parts.append(uzbek_int_to_words(int(frac_rem)))
+    elif not frac_parts:
+        frac_parts.append("nol")
+    return f"{int_words} butun {' '.join(frac_parts)}"
+
+
+def _num_str_to_uzbek(raw: str) -> str:
+    cleaned = raw.replace(",", ".")
+    if "." in cleaned:
+        int_s, frac_s = cleaned.split(".", 1)
+        return _decimal_to_uzbek(int_s, frac_s)
+    if len(cleaned) > 12:
+        return " ".join(uzbek_int_to_words(int(ch)) for ch in cleaned)
+    return uzbek_int_to_words(int(cleaned))
+
+
+def normalize_numbers_uz(text: str) -> str:
+    """Expand idioms, dates, years, times, fractions, units, counts, ordinals, decimals, and numbers."""
+    placeholders: dict[str, str] = {}
+
+    def _protect(m: re.Match[str]) -> str:
+        key = f"\x00P{len(placeholders)}\x00"
+        placeholders[key] = m.group(0)
+        return key
+
+    out = _PROTECT_TOKEN_RE.sub(_protect, text)
+
+    # 1. Special idioms (24/7 -> kecha-yu kunduz)
+    out = re.sub(r"(?<![\d/])24/7(?![\d/])", "kecha-yu kunduz", out)
+
+    # 2. Years (2026-yil, 2026-yilda)
+    out = re.sub(
+        r"\b(\d{4})[-‐‑–]?(yil(?:da|dan|ga|ning|ni)?)\b",
+        lambda m: f"{uzbek_ordinal_to_words(int(m.group(1)))} {m.group(2)}",
+        out,
+        flags=re.IGNORECASE,
+    )
+
+    # 3. Calendar dates (1-mart, 21-mart, 1-sentabrda)
+    out = re.sub(
+        rf"\b(\d{{1,2}})[-‐‑–]({_UZ_MONTHS_RE})(da|dan|ga|ning|ni)?\b",
+        lambda m: f"{uzbek_ordinal_to_words(int(m.group(1)))} {m.group(2)}{m.group(3) or ''}",
+        out,
+        flags=re.IGNORECASE,
+    )
+
+    # 4. Times HH:MM with optional 'soat ' prefix and suffix (da|dan|ga|gacha)
+    def _time_repl(m: re.Match[str]) -> str:
+        had_soat = bool(m.group(1))
+        h = int(m.group(2))
+        mins = int(m.group(3))
+        suffix = m.group(4) or ""
+        if h == 0 and mins == 0:
+            core = "nol nol" if had_soat else "yarim tun"
+        else:
+            h_words = uzbek_int_to_words(h)
+            if mins == 0:
+                core = h_words
+            elif mins < 10:
+                core = f"{h_words} nol {uzbek_int_to_words(mins)}"
+            else:
+                core = f"{h_words} {uzbek_int_to_words(mins)}"
+        prefix = "soat " if had_soat or not (h == 0 and mins == 0) else ""
+        return f"{prefix}{core}{suffix}"
+
+    out = re.sub(
+        r"(?i)(soat\s+)?(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(da|dan|ga|gacha)?(?!\d)",
+        _time_repl,
+        out,
+    )
+
+    # 5. Fractions (1/2 -> yarim, 1/4 -> chorak, 2/3 -> uchdan ikki)
+    def _frac_repl(m: re.Match[str]) -> str:
+        a = int(m.group(1))
+        b = int(m.group(2))
+        if not (1 <= a < b <= 20):
+            return m.group(0)
+        if (a, b) == (1, 2):
+            return "yarim"
+        if (a, b) == (1, 4):
+            return "chorak"
+        return f"{uzbek_int_to_words(b)}dan {uzbek_int_to_words(a)}"
+
+    out = re.sub(r"(?<![\d/])(\d{1,2})/(\d{1,2})(?![\d/])", _frac_repl, out)
+
+    # 6. Temperature (+25°C, -5°C, 20°)
+    def _temp_repl(m: re.Match[str]) -> str:
+        sign = m.group(1) or ""
+        num = _num_str_to_uzbek(m.group(2))
+        prefix = "plyus " if sign == "+" else ("minus " if sign == "-" else "")
+        return f"{prefix}{num} daraja"
+
+    out = re.sub(r"([+-])?\s*(\d+(?:[.,]\d+)?)\s*°\s*[CcСс]?", _temp_repl, out)
+
+    # 7. Numbers with attached or spaced units (16GB, 30fps, 100Mbps, 3.5GHz, 50%)
+    def _unit_repl(m: re.Match[str]) -> str:
+        num_words = _num_str_to_uzbek(m.group(1))
+        unit = m.group(2)
+        if unit.lower() == "fps":
+            return f"soniyasiga {num_words} kadr"
+        if unit == "Mbps":
+            return f"soniyasiga {num_words} megabit"
+        return f"{num_words} {_UNIT_WORDS_CS.get(unit, unit)}"
+
+    out = _UNIT_ATTACHED_RE.sub(_unit_repl, out)
+
+    # 8. Currencies ($100, 100$, €50, 50€)
+    out = re.sub(
+        r"\$\s*(\d+(?:[.,]\d+)?)",
+        lambda m: f"{_num_str_to_uzbek(m.group(1))} dollar",
+        out,
+    )
+    out = re.sub(
+        r"(\d+(?:[.,]\d+)?)\s*\$",
+        lambda m: f"{_num_str_to_uzbek(m.group(1))} dollar",
+        out,
+    )
+    out = re.sub(
+        r"€\s*(\d+(?:[.,]\d+)?)",
+        lambda m: f"{_num_str_to_uzbek(m.group(1))} yevro",
+        out,
+    )
+    out = re.sub(
+        r"(\d+(?:[.,]\d+)?)\s*€",
+        lambda m: f"{_num_str_to_uzbek(m.group(1))} yevro",
+        out,
+    )
+
+    # 9. Counting suffixes (1ta -> bitta, 21ta -> yigirma bitta, 3tasini -> uchtasini)
+    out = re.sub(
+        r"\b(\d+)\s*ta(sini|siga|sidan|ning|dan|si|ni|ga|da)?\b",
+        lambda m: f"{uzbek_count_to_words(int(m.group(1)))}{m.group(2) or ''}",
+        out,
+        flags=re.IGNORECASE,
+    )
+
+    # 10. Generic ordinals (3-chi, 2-o'rin, 10-sinf)
+    out = re.sub(
+        r"\b(\d{1,4})-(?:chi|inchi|nchi)\b",
+        lambda m: uzbek_ordinal_to_words(int(m.group(1))),
+        out,
+        flags=re.IGNORECASE,
+    )
+    out = re.sub(
+        r"\b(\d{1,4})-([A-Za-z'ʻʼ]+)",
+        lambda m: f"{uzbek_ordinal_to_words(int(m.group(1)))} {m.group(2)}",
+        out,
+    )
+
+    # 11. Numeric ranges (1-3, 10-15)
+    out = re.sub(
+        r"\b(\d{1,4})\s*[-–—]\s*(\d{1,4})\b",
+        lambda m: f"{uzbek_int_to_words(int(m.group(1)))} {uzbek_int_to_words(int(m.group(2)))}",
+        out,
+    )
+
+    # 12. Decimals (3.5, 0.25) — skip version numbers like 2.5.1 or IPs
+    out = re.sub(
+        r"(?<!\.)\b(\d+)[.,](\d+)\b(?!\.\d)",
+        lambda m: _decimal_to_uzbek(m.group(1), m.group(2)),
+        out,
+    )
+
+    # 13. Signed standalone numbers (+2, -10)
+    out = re.sub(
+        r"(?<!\w)([+-])(\d+)\b",
+        lambda m: f"{'plyus' if m.group(1) == '+' else 'minus'} {uzbek_int_to_words(int(m.group(2)))}",
+        out,
+    )
+
+    # 14. Other numbers with attached Uzbek suffix (2da, 10dan, 5ga, 100lik)
+    out = re.sub(
+        r"\b(\d+)(da|dan|ga|ka|qa|ni|ning|lar|larni|larga|larda|lardan|chi|lik)\b",
+        lambda m: f"{_num_str_to_uzbek(m.group(1))}{m.group(2)}",
+        out,
+        flags=re.IGNORECASE,
+    )
+
+    # 15. Remaining standalone integers
+    out = re.sub(r"\b(\d+)\b", lambda m: _num_str_to_uzbek(m.group(1)), out)
+
+    for key, val in placeholders.items():
+        out = out.replace(key, val)
+
+    return out
+
+
+def adapt_tech_terms_uz(text: str) -> str:
+    """Adapt common English/tech/app/unit terms to clear Uzbek Cyrillic phonetics."""
+    out = _APOSTROPHE_RE.sub("'", text)
+    for pat, repl in _TECH_MULTI_PHONETIC:
+        out = pat.sub(repl, out)
+    out = _TECH_CS_RE.sub(lambda m: _TECH_WORD_PHONETIC_CS[m.group(1)], out)
+    out = _TECH_CI_RE.sub(lambda m: _TECH_WORD_PHONETIC_CI[m.group(1).lower()], out)
+    return out
+
+
+def latin_to_cyrillic_uz(text: str) -> str:
+    """Single-pass context-aware Uzbek Latin -> Cyrillic transliterator for ElevenLabs TTS."""
+    text = _APOSTROPHE_RE.sub("'", text)
+    text = _UZ_SUFFIX_AFTER_APOS_RE.sub(r"\1\2", text)
+    for pat, repl in _CYR_LOANWORD_FIXES:
+        text = pat.sub(repl, text)
+    text = _TS_LOANWORD_RE.sub(lambda m: "Ц" if m.group(0)[0].isupper() else "ц", text)
 
     out: list[str] = []
     n = len(text)
-    for idx, ch in enumerate(text):
+    idx = 0
+    while idx < n:
+        ch = text[idx]
+        if not (("a" <= ch <= "z") or ("A" <= ch <= "Z") or ch == "'"):
+            out.append(ch)
+            idx += 1
+            continue
+
+        # 1. 3-character sequences: yo', s'h (Is'hoq -> Исҳоқ)
+        if idx + 3 <= n:
+            tri = text[idx : idx + 3]
+            if tri in _TRIPLE_CYR_MAP:
+                out.append(_TRIPLE_CYR_MAP[tri])
+                idx += 3
+                continue
+
+        # 2. Double 'y' before vowel: tayyor -> тайёр
+        if (
+            idx + 3 <= n
+            and ch in ("y", "Y")
+            and text[idx + 1] in ("y", "Y")
+            and text[idx + 2] in _LATIN_VOWELS
+        ):
+            out.append("Й" if ch == "Y" else "й")
+            idx += 1
+            continue
+
+        # 3. 2-character digraphs: o', g', sh, ch, ph, ck, ya, yo, yu, ye
+        if idx + 2 <= n:
+            di = text[idx : idx + 2]
+            if di in _DIGRAPH_CYR_MAP:
+                out.append(_DIGRAPH_CYR_MAP[di])
+                idx += 2
+                continue
+
+        # 4. Context-sensitive e/E: word-initial or after vowel -> э/Э, else е/Е
+        if ch in ("e", "E"):
+            prev_ch = text[idx - 1] if idx > 0 else ""
+            prev_out = out[-1] if out else ""
+            at_word_start = (idx == 0) or (not prev_ch.isalpha() and prev_ch != "'")
+            after_vowel = (prev_ch in _ALL_VOWELS) or (prev_out in _ALL_VOWELS)
+            if at_word_start or after_vowel:
+                out.append("Э" if ch == "E" else "э")
+            else:
+                out.append("Е" if ch == "E" else "е")
+            idx += 1
+            continue
+
+        # 5. Apostrophe: lexical tutuq belgisi between letters -> ъ, otherwise drop
         if ch == "'":
             prev_is_alpha = idx > 0 and text[idx - 1].isalpha()
             next_is_alpha = idx + 1 < n and text[idx + 1].isalpha()
             if prev_is_alpha and next_is_alpha:
                 out.append("ъ")
+            idx += 1
             continue
-        out.append(_SINGLE_MAP.get(ch, ch))
+
+        # 6. Contextual c/C
+        if ch in ("c", "C"):
+            next_ch = text[idx + 1].lower() if idx + 1 < n else ""
+            if next_ch in ("e", "i", "y", "е", "и", "э"):
+                out.append("С" if ch == "C" else "с")
+            else:
+                out.append("К" if ch == "C" else "к")
+            idx += 1
+            continue
+
+        # 7. Single letter lookup
+        out.append(_SINGLE_CYR_MAP.get(ch, ch))
+        idx += 1
+
     return "".join(out)
+
+
+def _latin_to_cyrillic_uz(text: str) -> str:
+    """Backwards-compatible alias for single-pass Uzbek Latin -> Cyrillic transliteration."""
+    return latin_to_cyrillic_uz(text)
 
 
 def _normalize_standard_uzbek_orthography(text: str) -> str:
@@ -317,52 +923,9 @@ def _apply_gemini_uzbek_phonetics(text: str) -> str:
     return out
 
 
-def _clean_text_segment(segment: str) -> str:
-    cleaned = _URL_RE.sub("", segment)
-    cleaned = cleaned.replace("~", "...")
-    cleaned = _MARKDOWN_RE.sub("", cleaned)
-    cleaned = _EMOJI_RE.sub(" ", cleaned)
-    cleaned = _APOSTROPHE_RE.sub("'", cleaned)
-    cleaned = _ELONGATED_RE.sub(r"\1\1", cleaned)
-    cleaned = _normalize_standard_uzbek_orthography(cleaned)
-    cleaned = to_tashkent_spoken(cleaned)
-    cleaned = _apply_lore_phonetics(cleaned)
-
+def _expand_short_uz_tokens(text: str) -> str:
     words: list[str] = []
-    for token in cleaned.split():
-        prefix = ""
-        suffix = ""
-        core = token
-        while core and not core[0].isalnum() and core[0] != "'":
-            prefix += core[0]
-            core = core[1:]
-        while core and not core[-1].isalnum() and core[-1] != "'":
-            suffix = core[-1] + suffix
-            core = core[:-1]
-        replacement = _UZ_ABBREVIATIONS.get(core.lower())
-        if replacement:
-            words.append(f"{prefix}{replacement}{suffix}")
-        else:
-            words.append(token)
-
-    normalized = " ".join(words)
-    return _latin_to_cyrillic_uz(normalized)
-
-
-def _clean_uzbek_latin_for_speech(text: str) -> str:
-    """Clean text and apply colloquial Tashkent spoken Uzbek forms while keeping Latin script."""
-    seg = _AUDIO_TAG_TOKEN_RE.sub(" ", text)
-    seg = _URL_RE.sub("", seg)
-    seg = seg.replace("~", "...")
-    seg = _MARKDOWN_RE.sub("", seg)
-    seg = _EMOJI_RE.sub(" ", seg)
-    seg = _APOSTROPHE_RE.sub("'", seg)
-    seg = _ELONGATED_RE.sub(r"\1\1", seg)
-    seg = _normalize_standard_uzbek_orthography(seg)
-    seg = to_tashkent_spoken(seg)
-    seg = _apply_lore_phonetics(seg)
-    words: list[str] = []
-    for token in seg.split():
+    for token in text.split():
         prefix = ""
         suffix = ""
         core = token
@@ -374,24 +937,76 @@ def _clean_uzbek_latin_for_speech(text: str) -> str:
             core = core[:-1]
         replacement = _UZ_ABBREVIATIONS.get(core.lower())
         words.append(f"{prefix}{replacement}{suffix}" if replacement else token)
-    return _SPACE_RE.sub(" ", " ".join(words)).strip()
+    return " ".join(words)
+
+
+def _clean_text_segment(segment: str) -> str:
+    prepared, _ = prepare_text_for_elevenlabs(segment, strip_tags=True)
+    return prepared
+
+
+def _clean_uzbek_latin_for_speech(text: str) -> str:
+    """Clean text and apply colloquial Tashkent spoken Uzbek + number/unit/abbr normalization in Latin."""
+    seg = _AUDIO_TAG_TOKEN_RE.sub(" ", text)
+    seg = _URL_RE.sub("", seg)
+    seg = seg.replace("~", "...")
+    seg = _MARKDOWN_RE.sub("", seg)
+    seg = _EMOJI_RE.sub(" ", seg)
+    seg = _APOSTROPHE_RE.sub("'", seg)
+    seg = _ELONGATED_RE.sub(r"\1\1", seg)
+    seg = _normalize_standard_uzbek_orthography(seg)
+    lang = detect_speech_language(seg)
+    if lang in ("ja", "ru", "en"):
+        return _SPACE_BEFORE_PUNCT_RE.sub(r"\1", _SPACE_RE.sub(" ", seg)).strip()
+    seg = to_tashkent_spoken(seg)
+    seg = expand_uzbek_abbreviations(seg)
+    seg = normalize_numbers_uz(seg)
+    seg = _apply_lore_phonetics(seg)
+    seg = _expand_short_uz_tokens(seg)
+    return _SPACE_BEFORE_PUNCT_RE.sub(r"\1", _SPACE_RE.sub(" ", seg)).strip()
+
+
+def prepare_text_for_elevenlabs(text: str, strip_tags: bool = True) -> tuple[str, str]:
+    """Clean, detect language, normalize numbers/units/abbrs, and prepare text for ElevenLabs."""
+    if strip_tags:
+        cleaned = _AUDIO_TAG_TOKEN_RE.sub(" ", text)
+    else:
+        cleaned = text
+    cleaned = _URL_RE.sub("", cleaned)
+    cleaned = cleaned.replace("~", "...")
+    cleaned = _MARKDOWN_RE.sub("", cleaned)
+    cleaned = _EMOJI_RE.sub(" ", cleaned)
+    cleaned = _APOSTROPHE_RE.sub("'", cleaned)
+    cleaned = _ELONGATED_RE.sub(r"\1\1", cleaned)
+    cleaned = _normalize_standard_uzbek_orthography(cleaned)
+
+    lang = detect_speech_language(cleaned)
+    if lang in ("ja", "ru", "en"):
+        normalized = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", _SPACE_RE.sub(" ", cleaned)).strip()
+        return normalized, lang
+
+    if lang == "uz_cyr":
+        cleaned = normalize_numbers_uz(cleaned)
+        cleaned = expand_uzbek_abbreviations(cleaned)
+        cleaned = adapt_tech_terms_uz(cleaned)
+        cleaned = latin_to_cyrillic_uz(cleaned)
+        normalized = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", _SPACE_RE.sub(" ", cleaned)).strip()
+        return normalized, "uz"
+
+    cleaned = to_tashkent_spoken(cleaned)
+    cleaned = expand_uzbek_abbreviations(cleaned)
+    cleaned = normalize_numbers_uz(cleaned)
+    cleaned = _apply_lore_phonetics(cleaned)
+    cleaned = adapt_tech_terms_uz(cleaned)
+    cleaned = _expand_short_uz_tokens(cleaned)
+    normalized = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", _SPACE_RE.sub(" ", cleaned)).strip()
+    return latin_to_cyrillic_uz(normalized), "uz"
 
 
 def _prepare_uzbek_for_tts(text: str, strip_tags: bool = True) -> str:
     """Prepare Uzbek text for ElevenLabs: strip robotic audio tags by default and convert to Uzbek Cyrillic."""
-    parts = _AUDIO_TAG_TOKEN_RE.split(text)
-    processed: list[str] = []
-    for part in parts:
-        if not part:
-            continue
-        if _AUDIO_TAG_TOKEN_RE.fullmatch(part):
-            if not strip_tags:
-                processed.append(part.lower())
-        else:
-            cleaned = _clean_text_segment(part)
-            if cleaned:
-                processed.append(cleaned)
-    return _SPACE_RE.sub(" ", " ".join(processed)).strip()
+    prepared, _ = prepare_text_for_elevenlabs(text, strip_tags=strip_tags)
+    return prepared
 
 
 def _pcm_to_ogg_opus(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes | None:
@@ -533,6 +1148,7 @@ class ElevenLabsTTS:
         voice_id: str,
         model_id: str,
         voice_settings: dict[str, Any],
+        language_code: str | None = "uz",
     ) -> tuple[bytes | None, int | None]:
         url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=opus_48000_64"
         payload: dict[str, Any] = {
@@ -540,8 +1156,8 @@ class ElevenLabsTTS:
             "model_id": model_id,
             "voice_settings": voice_settings,
         }
-        if model_id != "eleven_multilingual_v2":
-            payload["language_code"] = "uz"
+        if model_id != "eleven_multilingual_v2" and language_code:
+            payload["language_code"] = language_code
 
         headers = {
             "xi-api-key": self.api_key,
@@ -553,7 +1169,7 @@ class ElevenLabsTTS:
                 resp = self._client.post(url, json=payload, headers=headers)
                 if resp.status_code == 200:
                     return resp.content, 200
-                logger.warning("ElevenLabs HTTP %s (%s): %s", resp.status_code, model_id, resp.text[:200])
+                logger.warning("ElevenLabs HTTP %s (%s, lang=%s): %s", resp.status_code, model_id, bool(language_code), resp.text[:200])
                 if resp.status_code in (500, 502, 503, 504) and attempt == 0:
                     time.sleep(0.4)
                     continue
@@ -576,18 +1192,48 @@ class ElevenLabsTTS:
         if not self.api_key:
             return None
 
-        vid = (voice_id or self.default_voice_id).strip() or self.default_voice_id
-        voice_settings = MOOD_VOICE_SETTINGS.get(mood, MOOD_VOICE_SETTINGS["playful"])
+        speech_text, lang_code = prepare_text_for_elevenlabs(text, strip_tags=True)
+        if not speech_text:
+            return None
 
+        vid = (voice_id or self.default_voice_id).strip() or self.default_voice_id
+        base_settings = dict(MOOD_VOICE_SETTINGS.get(mood, MOOD_VOICE_SETTINGS["playful"]))
+
+        cache_key = self.api_key[:12]
+        cached = _ELEVENLABS_MODEL_CACHE.get(cache_key)
         models_to_try = [self.model_id] + [m for m in _MODEL_FALLBACK_CHAIN if m != self.model_id]
+        if cached and cached[0] in models_to_try:
+            models_to_try.remove(cached[0])
+            models_to_try.insert(0, cached[0])
+
         for model in models_to_try:
-            speech_text = _prepare_uzbek_for_tts(text, strip_tags=True)
-            if not speech_text:
-                return None
-            audio, status = self._call_tts(speech_text, vid, model, voice_settings)
-            if audio:
-                return audio
-            if status is None or not (400 <= status < 500) or status in (401, 403, 429):
+            voice_settings = dict(base_settings)
+            if model.startswith(("eleven_v3", "eleven_v4")):
+                # Eleven v3/v4 require discrete stability values (0.0 Creative, 0.5 Natural, 1.0 Robust)
+                voice_settings["stability"] = 0.5
+
+            if model == "eleven_multilingual_v2":
+                lang_attempts = [False]
+            elif cached and cached[0] == model and not cached[1]:
+                lang_attempts = [False]
+            else:
+                lang_attempts = [True, False]
+
+            for use_lang in lang_attempts:
+                audio, status = self._call_tts(
+                    speech_text,
+                    vid,
+                    model,
+                    voice_settings,
+                    language_code=(lang_code if use_lang else None),
+                )
+                if audio:
+                    _ELEVENLABS_MODEL_CACHE[cache_key] = (model, use_lang)
+                    return audio
+                if status in (401, 403, 429) or status is None:
+                    return None
+                if status in (400, 422) and use_lang:
+                    continue
                 break
         return None
 

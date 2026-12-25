@@ -52,7 +52,7 @@ class JishukaEngineTests(unittest.TestCase):
 
     def test_real_girl_persona_local_intents(self) -> None:
         r_who = self.engine.reply(2, "Fan", "sen kimsan?")
-        self.assertIn("Toshkent", r_who)
+        self.assertIn("Jishuka", r_who)
         self.assertNotIn("Overgeared", r_who)
         self.assertNotIn("Bow Saint", r_who)
         r_coffee = self.engine.reply(2, "Fan", "kofe ichamizmi?")
