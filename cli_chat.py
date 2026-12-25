@@ -18,7 +18,7 @@ def main() -> None:
     user_id = 1001
     tg_name = "Mehmon"
 
-    print("🏹 Jishuka AI (Lokal Terminal Rejimi)")
+    print("Jishuka AI (Lokal Terminal Rejimi — Ada Wong xarakteri)")
     print("Buyruqlar: /profile, /teach savol | javob, /reset, exit")
     print("-" * 50)
 
@@ -27,13 +27,13 @@ def main() -> None:
             try:
                 user_text = input("Siz: ").strip()
             except (EOFError, KeyboardInterrupt):
-                print("\nXayr!")
+                print("\nXayr.")
                 break
 
             if not user_text:
                 continue
             if user_text.lower() in {"exit", "quit", "chiqish"}:
-                print("Jishuka: Ko'rishguncha! 🏹")
+                print("Jishuka: Ko'rishguncha. Ehtiyot bo'l.")
                 break
             if user_text == "/profile":
                 prof = engine.get_profile(user_id, tg_name)
@@ -44,7 +44,7 @@ def main() -> None:
                 continue
             if user_text == "/reset":
                 engine.reset(user_id)
-                print("Jishuka: Xotira tozalandi! Qani boshidan boshlaymiz~")
+                print("Jishuka: Xotira tozalandi. Boshidan boshlaymiz.")
                 continue
             if user_text.startswith("/teach "):
                 payload = user_text[7:].strip()

@@ -1083,6 +1083,36 @@ class MemoryStore:
         item = self.get_random_sticker_item(tag)
         return item["file_id"] if item else None
 
+    def get_sticker_by_file_id(self, file_id: str) -> dict[str, str] | None:
+        """Look up saved sticker/GIF metadata (tag, media_type, set_name, description) by file_id."""
+        if not file_id:
+            return None
+        row = self._fetchone(
+            "SELECT tag, file_id, COALESCE(media_type, 'sticker') AS media_type, "
+            "COALESCE(set_name, '') AS set_name, COALESCE(description, '') AS description "
+            "FROM stickers WHERE file_id = ?",
+            (file_id,),
+        )
+        if not row:
+            return None
+        return {
+            "tag": str(row.get("tag") or ""),
+            "file_id": str(row.get("file_id") or ""),
+            "media_type": str(row.get("media_type") or "sticker"),
+            "set_name": str(row.get("set_name") or ""),
+            "description": str(row.get("description") or ""),
+        }
+
+    def update_sticker_description(self, file_id: str, description: str) -> None:
+        """Persist a visual description for an existing saved sticker/GIF row."""
+        clean_desc = (description or "").strip()[:140]
+        if not file_id or not clean_desc:
+            return
+        self._exec(
+            "UPDATE stickers SET description = ? WHERE file_id = ?",
+            (clean_desc, file_id),
+        )
+
     def delete_stickers_by_tag(self, tag: str) -> int:
         """Delete all saved stickers/GIFs under a tag and return count deleted."""
         clean_tag = tag.strip().lower()

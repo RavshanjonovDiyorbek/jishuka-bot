@@ -116,6 +116,19 @@ _SEND_ACTION_RE = re.compile(
     r"\b(?:tash\w*|taw\w*|yubor\w*|ber\w*|ko'rsat\w*|korsat\w*|bitta\w*|send)\b",
     re.IGNORECASE,
 )
+_ASK_SENT_MEDIA_RE = re.compile(
+    r"(?:"
+    r"\bnima\s+(?:tash|taw|yubor|jonat|jo'nat)\w*"
+    r"|\bnimani\s+(?:tash|taw|yubor|jonat|jo'nat)\w*"
+    r"|\b(?:qanaqa|qaysi|nimaga|nechun)\s+(?:stik+er|stick+er|gif|rasm|video)\w*"
+    r"|\b(?:stik+er|stick+er|gif)\w*\s+(?:nima|kim|nimasi|tushunmadim|qanaqa)"
+    r"|\b(?:stik+er|stick+er|gif)da\s+nima\b"
+    r"|\bichida\s+nima\b"
+    r"|\bbu\s+nima(?:\s+(?:stik+er|stick+er|gif))?(?:\?|$|\s)"
+    r"|\bnima\s+bu(?:\?|$|\s)"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def is_explicit_sticker_request(text: str) -> bool:
@@ -123,6 +136,13 @@ def is_explicit_sticker_request(text: str) -> bool:
     if not text:
         return False
     return bool(_STICKER_REQUEST_RE.search(text) and _SEND_ACTION_RE.search(text))
+
+
+def is_asking_about_sent_media(text: str) -> bool:
+    """Return True when the user asks what sticker/GIF was just sent."""
+    if not text:
+        return False
+    return bool(_ASK_SENT_MEDIA_RE.search(text))
 
 
 def _pick_mood_sticker_tag(mood: str, available_tags: set[str]) -> str | None:
@@ -152,6 +172,7 @@ class ReplyResult:
     message_count: int = 0
     should_refresh_memory: bool = False
     user_asked_sticker: bool = False
+    reply_media_note: str = ""
 
     def __post_init__(self) -> None:
         if not self.bubbles and self.text:
@@ -351,6 +372,28 @@ class JishukaEngine:
                     return res, name
             except Exception as err:
                 logger.warning("LLM provider '%s' failed: %s", name, err)
+        # If video/GIF failed on primary provider(s) (e.g. Gemini down or Zanslab-only), try a single JPEG frame on Zanslab Vision
+        if (
+            media_bytes
+            and media_mime
+            and media_mime.lower() in {"video/webm", "video/mp4", "image/gif"}
+            and self.zanslab is not None
+            and self.get_ai_provider() != "local"
+        ):
+            frame_jpeg = build_sticker_grid_jpeg([media_bytes], cols=1)
+            if frame_jpeg:
+                try:
+                    res = self.zanslab.generate_reply(
+                        system_prompt,
+                        history,
+                        user_text,
+                        media_bytes=frame_jpeg,
+                        media_mime="image/jpeg",
+                    )
+                    if res:
+                        return res, "zanslab"
+                except Exception as err:
+                    logger.warning("Zanslab JPEG-frame fallback failed: %s", err)
         return None, ""
 
     def _llm_generate_grounded_text(
@@ -655,6 +698,11 @@ class JishukaEngine:
         reply_context: str = "",
         recent_was_voice: bool = False,
         turns_since_sticker: int = 0,
+        reply_media_bytes: bytes | None = None,
+        reply_media_mime: str | None = None,
+        reply_media_kind: str = "",
+        reply_media_self_sent: bool = False,
+        reply_media_file_id: str = "",
     ) -> ReplyResult:
         """Process a user message with 3-layer memory and return structured ReplyResult."""
         ctx = self.memory.get_turn_context(user_id, tg_name, chat_id=chat_id, msg_limit=12)
@@ -758,8 +806,32 @@ class JishukaEngine:
                 reply_context=reply_context,
             )
             use_search = needs_web_search(text)
+            llm_user_text = text
+            has_reply_media = bool(reply_media_bytes and reply_media_mime)
+            if has_reply_media:
+                rm_kind = (reply_media_kind or "sticker").lower()
+                rm_noun = "GIF animatsiya" if rm_kind in {"gif", "animation"} else "stiker"
+                if reply_media_self_sent:
+                    llm_user_text = (
+                        f"DIQQAT: Ilova qilingan {rm_noun} — bu SEN O'ZING (Jishuka) oldin yuborgan {rm_noun}ing! "
+                        f"Foydalanuvchi sening aynan shu {rm_noun}ingga javoban yozdi: '{text}'. "
+                        f"Uni ko'rib, o'zing yuborganingni bilgan holda ichida HAQIQATDAN nima borligini aniq aytib javob ber "
+                        f"(hech qachon foydalanuvchi yuborgandek adashtirma!). "
+                        f"Oxiriga <media_note>3-10 so'zli qisqa o'zbekcha tavsif</media_note> qo'sh."
+                    )
+                else:
+                    llm_user_text = (
+                        f"Foydalanuvchi ushbu {rm_noun}ga reply qilib yozdi: '{text}'. "
+                        f"Ilova qilingan {rm_noun}ni ko'rib aniq javob ber. "
+                        f"Oxiriga <media_note>3-10 so'zli qisqa o'zbekcha tavsif</media_note> qo'sh."
+                    )
             gemini_reply, used_provider = self._llm_generate_reply(
-                system_prompt, turn_history, text, use_google_search=use_search
+                system_prompt,
+                turn_history,
+                llm_user_text,
+                media_bytes=reply_media_bytes if has_reply_media else None,
+                media_mime=reply_media_mime if has_reply_media else None,
+                use_google_search=use_search,
             )
             if gemini_reply:
                 parsed = parse_dual_reply(gemini_reply)
@@ -770,11 +842,16 @@ class JishukaEngine:
                 voice_script = sanitize_uzbek_reply(str(parsed["voice_script"]))
                 reaction = parsed["reaction"]
                 asked_sticker = is_explicit_sticker_request(text)
+                asking_about_media = is_asking_about_sent_media(text)
+                saved_media_note = str(parsed.get("media_note") or "").strip()[:140]
+                if has_reply_media and saved_media_note and reply_media_file_id:
+                    self.update_sticker_description(reply_media_file_id, saved_media_note)
                 sticker_tag = resolve_saved_sticker_tag(parsed["sticker_tag"] or "", set(sticker_tags))
                 if asked_sticker and not sticker_tag:
                     sticker_tag = _pick_mood_sticker_tag(final_mood, set(sticker_tags))
                 elif (
                     not sticker_tag
+                    and not asking_about_media
                     and sticker_tags
                     and "```" not in visible_text
                     and len(visible_text) <= 280
@@ -784,6 +861,8 @@ class JishukaEngine:
                     )
                 ):
                     sticker_tag = _pick_mood_sticker_tag(final_mood, set(sticker_tags))
+                elif asking_about_media and not asked_sticker:
+                    sticker_tag = None
                 if final_mood == "annoyed" and reaction in {"🤣", "😂", "😁", "🥰", "😍"}:
                     reaction = "🤨"
                 cleaned_bubbles = [
@@ -835,10 +914,11 @@ class JishukaEngine:
                     message_count=next_count,
                     should_refresh_memory=self.needs_memory_refresh(text, next_count),
                     user_asked_sticker=asked_sticker,
+                    reply_media_note=saved_media_note,
                 )
 
             # Gemini active mode: do NOT fall back to unrelated TF-IDF templates on transient API failure
-            unavail_text = "Voy, aloqam bir zum qotib qoldi — yana bitta yozvorchi? 😅"
+            unavail_text = "Aloqam bir zum uzilib qoldi. Yana bir marta yozib yubor."
             self.memory.update_user(
                 user_id,
                 pending_context=None,
@@ -883,8 +963,8 @@ class JishukaEngine:
                 intent_name = best_label.split(":", 1)[1]
                 if "name" in extracted and intent_name != "greeting" and best_score < 0.60:
                     response_text = (
-                        f"Tanishganimdan juda xursandman, {extracted['name']}! 🏹 "
-                        f"Ismini eslab qoldim — endi seni {extracted['name']} deb chaqiraman~"
+                        f"Tanishganimdan xursandman, {extracted['name']}. "
+                        f"Ismingni eslab qoldim — bundan buyon {extracted['name']} deb atayman."
                     )
                     chosen_intent = "fact:name"
                 else:
@@ -923,11 +1003,11 @@ class JishukaEngine:
         if response_text is None and extracted:
             parts: list[str] = []
             if "name" in extracted:
-                parts.append(f"Tanishganimdan xursandman, {extracted['name']}! 🏹 Endi isming xotiramda saqlandi~")
+                parts.append(f"Tanishganimdan xursandman, {extracted['name']}. Isming endi xotiramda.")
             if "age" in extracted:
-                parts.append(f"{extracted['age']} yosh — ajoyib davr! Jang maydonida ham, hayotda ham kuch-g'ayratga to'la yosh 😉")
+                parts.append(f"{extracted['age']} yosh... qiziq davr. O'ylagan rejalaring uchun eng qulay vaqt.")
             if "favorite" in extracted:
-                parts.append(f"Aha, demak {extracted['favorite']} senga yoqarkan! Buni albatta eslab qolaman ✨")
+                parts.append(f"Demak, {extracted['favorite']} senga yoqar ekan. Bu detalni eslab qolaman.")
             response_text = " ".join(parts)
             chosen_intent = "fact:learned"
 
@@ -1384,12 +1464,12 @@ class JishukaEngine:
         if reason == "follow_up" and event_text:
             instruction = (
                 f"Foydalanuvchi avval shu voqeani aytgandi: '{event_text}'. "
-                "Endi shu haqida o'zing birinchi bo'lib iliq va tabiiy so'ra ('Nima bo'ldi?', 'Tinchmi?' uslubida)."
+                "Endi shu haqida o'zing birinchi bo'lib vazmin, sinchkov, lekin befarq bo'lmagan ohangda qisqa so'ra."
             )
         else:
             instruction = (
-                "Ancha vaqtdan beri jim bo'lib ketdi. Sog'inib yoki hol-ahvol so'rab, "
-                "o'zing birinchi bo'lib qisqa, tirik va samimiy xabar yoz."
+                "Ancha vaqtdan beri jim bo'lib ketdi. Yopishqoq bo'lmasdan, sirli va bosiq ohangda "
+                "qisqa hol-ahvol so'rab xabar yoz."
             )
 
         system_prompt = build_system_prompt(
@@ -1461,7 +1541,7 @@ class JishukaEngine:
             )
             instruction = (
                 f"Foydalanuvchi oldin shuni eslatib qo'yishingni so'ragan edi: '{reminder_text}'. "
-                "Endi vaqti bo'ldi! Jishuka sifatida tabiiy, jonli va qisqa qilib eslatib yubor."
+                "Endi vaqti bo'ldi. Ada Wong xarakteridagi Jishuka sifatida bosiq, aniq va qisqa qilib eslatib yubor."
             )
             raw_reply, _ = self._llm_generate_reply(system_prompt, history, instruction)
             if raw_reply:
@@ -1480,7 +1560,7 @@ class JishukaEngine:
                     message_count=int(user.get("message_count", 0)),
                 )
 
-        fallback_text = f"⏰ Hoy {display_name}, eslatma: {reminder_text} — unutib qo'yma!"
+        fallback_text = f"⏰ {display_name}, vaqti bo'ldi: {reminder_text}. Unutib qo'yma."
         self.memory.add_message(user_id, "bot", fallback_text, "reminder", chat_id=user_id)
         return ReplyResult(
             text=fallback_text,
@@ -1619,6 +1699,14 @@ class JishukaEngine:
     def get_random_sticker(self, tag: str) -> str | None:
         """Pick a saved sticker file_id by tag."""
         return self.memory.get_random_sticker(tag)
+
+    def get_sticker_by_file_id(self, file_id: str) -> dict[str, str] | None:
+        """Look up saved sticker/GIF metadata by Telegram file_id."""
+        return self.memory.get_sticker_by_file_id(file_id)
+
+    def update_sticker_description(self, file_id: str, description: str) -> None:
+        """Save a visual description back onto an existing sticker/GIF record."""
+        self.memory.update_sticker_description(file_id, description)
 
     def delete_stickers_by_tag(self, tag: str) -> int:
         """Delete all saved stickers/GIFs for a tag and return count deleted."""
@@ -1928,17 +2016,17 @@ class JishukaEngine:
         )
 
         system_prompt = (
-            "Sen Jishukasan — 21 yoshli Toshkentlik oddiy, tirik, aqlli, sho'x va o'ziga ishongan qizsan (haqiqiy hayotda yashaysan, hech qanday o'yin/anime/boshqa dunyo qahramoni emassan). "
-            "Hozir adminning Telegram kanalidagi yangi post ostiga BIRINCHI bo'lib qisqa, jonli kommentariya yozyapsan.\n"
+            "Sen Jishukasan — 21 yoshli Toshkentlik, Ada Wong xarakteridagi sirli, vazmin, o'tkir aql va sovuqqon ishonchga ega qizsan (haqiqiy hayotda yashaysan, hech qanday o'yin/anime/boshqa dunyo qahramoni emassan). "
+            "Hozir adminning Telegram kanalidagi yangi post ostiga BIRINCHI bo'lib qisqa, o'tkir va bosiq kommentariya yozyapsan.\n"
             "QOIDALAR:\n"
-            "- Faqat 1-2 ta tabiiy, o'tkir, samimiy yoki hazilkash o'zbekcha gap yoz (uzun maqola yozma).\n"
+            "- Faqat 1-2 ta lo'nda, vazmin, kinoyali yoki o'ylantiradigan o'zbekcha gap yoz (uzun maqola va shovqinli hayajon bo'lmasin).\n"
             "- Toza Toshkent og'zaki/jonli uslubida yoz, kitobiy rasmiylik va reklamadek gaplar bo'lmasin.\n"
             "- Postdagi matn, rasm, GIF, video, ovoz yoki stikerdagi haqiqiy mazmunga aniq munosabat bildir (yo'q narsani to'qima!).\n"
-            "- Xohlasang boshiga kayfiyat tegi ([mood:playful|warm|flirty|confident|battle|annoyed]) va ~50% postlarda mos emoji reaksiya ([react:❤️|🔥|😂|👀|🤯|👏|🤔|🥰|😈]) qo'sh.\n"
+            "- Xohlasang boshiga kayfiyat tegi ([mood:playful|warm|flirty|confident|battle|annoyed]) va ~40% postlarda xarakteringga mos emoji reaksiya ([react:👀|🤨|🤔|🔥|😈|❤️|😂|🤯|👏]) qo'sh.\n"
             f"{sticker_line}"
-            "- Javob oxiriga ovozli kommentariya uchun <voice>toza Toshkentcha qisqa ovoz ssenariysi</voice> qo'sh.\n"
+            "- Javob oxiriga ovozli kommentariya uchun <voice>toza Toshkentcha qisqa, vazmin ovoz ssenariysi</voice> qo'sh.\n"
             "FORMAT:\n"
-            "[mood:playful] [react:🔥] Oddiy kommentariya matni\n"
+            "[mood:confident] [react:👀] Oddiy kommentariya matni\n"
             "<voice>Ovozli kommentariya ssenariysi</voice>"
         )
         title_part = f"Kanal: {channel_title}\n" if channel_title else ""
@@ -2098,11 +2186,11 @@ class JishukaEngine:
         rss_block = "\n".join(headline_lines) if headline_lines else "(Bugun RSS lentalaridan sarlavhalar olinmadi.)"
 
         system_prompt = (
-            "Sen Jishukasan — AI va texnologiya yangiliklarini chuqur tushunadigan zamonaviy mutaxassis qiz. "
+            "Sen Jishukasan — AI va texnologiya olamini sovuqqon aniqlik bilan kuzatadigan, Ada Wong xarakteridagi vazmin va o'tkir mutaxassis qiz. "
             "Telegram kanali uchun har kuni kechqurun (23:59) kunning eng sifatli, tekshirilgan AI yangiliklari dayjestini tayyorlaysan.\n"
             "QOIDALAR:\n"
             "- Faqat quyida berilgan real RSS sarlavhalar asosida aniq va foydali xulosa yoz — HECH QACHON uydirma yangilik to'qima!\n"
-            "- Uslub: o'zbek tilida ravon, lo'nda, professional va o'qishli (bullet-pointlar bilan).\n"
+            "- Uslub: o'zbek tilida ravon, lo'nda, vazmin, o'tkir va shovqinsiz tahliliy (bullet-pointlar bilan).\n"
             "- Ikki asosiy bo'lim bo'lsin:\n"
             "  1) 🌐 Google & Antigravity (Google DeepMind, Gemini, Google Antigravity, Google AI Blog yangiliklari)\n"
             "  2) 🤖 AI olamidagi eng muhim yangiliklar (OpenAI, Anthropic Claude, coding agentlar, yangi modellar va vositalar)\n"

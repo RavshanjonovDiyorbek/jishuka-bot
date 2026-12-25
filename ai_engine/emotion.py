@@ -27,12 +27,12 @@ def circadian_energy(tz_name: str = "Asia/Tashkent", now_utc: datetime | None = 
 
     minutes = local_dt.hour * 60 + local_dt.minute
     if minutes >= 23 * 60 + 30 or minutes < 6 * 60 + 30:
-        return 0.30, "Kechasi uyqisiragan, sokin va mayin ohang (past va iliq ovoz)"
+        return 0.30, "Tungi sokin, past ohangli, sirli va bosiq ovoz"
     if 6 * 60 + 30 <= minutes < 11 * 60:
-        return 0.65, "Ertalabki tetik, yengil va yangi kun kayfiyati"
+        return 0.60, "Ertalabki xotirjam, tiniq va sovuqqon fokusli kayfiyat"
     if 11 * 60 <= minutes < 18 * 60:
-        return 0.85, "Kunduzgi faol, sho'x va quvnoq energiya"
-    return 0.72, "Kechqurungi iliq, samimiy va biroz romantik kayfiyat"
+        return 0.78, "Kunduzgi hushyor, vazmin va o'ziga ishongan energiya"
+    return 0.68, "Kechqurungi sirli, mayin pichingli va sokin kayfiyat"
 
 
 def update_emotional_state(
@@ -68,14 +68,14 @@ def update_emotional_state(
         new_tension = max(0.0, min(1.0, 0.72 * tension + 0.28 * target_tension))
 
     if new_tension >= 0.45:
-        note = "Yoqimtoy nozli araz — qo'pol bo'lma, lekin sal o'pkalab, noz bilan gapir; uzr so'rasa yoki erkalasa yumshab bor"
+        note = "Muzdek sovuqqonlik va o'tkir chegara — baqirma va qo'pol bo'lma, lekin qisqa, keskin va vazmin gapir; samimiy uzr so'rasa sekin yumsha"
     elif new_tension >= 0.20:
-        note = "Yengil o'pkalash/araz qoldig'i bor — biroz sho'x piching bilan gapir"
+        note = "Yengil masofa va piching bor — qisqa, bosiq va nozik kinoya bilan javob ber"
     elif new_valence >= 0.55:
-        note = "Juda xursand, mehribon va ilhomlangan holat"
+        note = "Kamdan-kam ochiladigan iliq va sirli kayfiyat — vazmin, lekin chin dildan mehrli"
     elif new_valence <= -0.25:
-        note = "Biroz sovuq va ehtiyotkor holat"
+        note = "Biroz sovuq, ehtiyotkor va sinchkov holat"
     else:
-        note = "Muvozanatli, samimiy va tabiiy holat"
+        note = "Xotirjam, sirli, o'ziga ishongan va bosiq holat"
 
     return round(new_valence, 3), round(new_tension, 3), note

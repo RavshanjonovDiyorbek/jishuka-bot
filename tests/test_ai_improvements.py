@@ -569,6 +569,91 @@ class AIImprovementsTests(unittest.TestCase):
         finally:
             mem_client.close()
 
+    def test_reply_to_sent_sticker_vision_and_stray_cyrillic_guard(self) -> None:
+        from ai_engine.engine import is_asking_about_sent_media
+
+        # 1. Stray Cyrillic leaked into Latin Uzbek reply is transliterated cleanly
+        leaked = "Nima tashlardim, o'zing stiker bilan gaplashishni boshladingmi дедим-да, tentakcha!"
+        fixed = sanitize_uzbek_reply(leaked)
+        self.assertIn("dedim-da", fixed)
+        self.assertNotIn("дедим", fixed)
+        # Full Cyrillic / Russian replies remain untouched
+        full_ru = "Привет, как дела сегодня? Всё хорошо."
+        self.assertEqual(sanitize_uzbek_reply(full_ru), full_ru)
+
+        # 2. Asking about sent sticker/GIF detection
+        self.assertTrue(is_asking_about_sent_media("Nima tawadin tentak"))
+        self.assertTrue(is_asking_about_sent_media("nima tashlading?"))
+        self.assertTrue(is_asking_about_sent_media("stikerda nima bor"))
+        self.assertTrue(is_asking_about_sent_media("qanaqa gif bu"))
+        self.assertFalse(is_asking_about_sent_media("Salom, nima gap?"))
+        self.assertFalse(is_asking_about_sent_media("menga stiker tashla"))
+
+        # 3. Sticker lookup + description persistence via reply_rich Vision
+        self.engine.add_sticker("playful", "fid_ada_1", 1, media_type="sticker", set_name="ada_pack")
+        self.assertEqual(self.engine.get_sticker_by_file_id("fid_ada_1")["description"], "")  # type: ignore[index]
+
+        captured: dict = {}
+        stub = MagicMock()
+        stub.model = "gemini-3.5-flash-lite"
+
+        def fake_gen(sys_p, hist, user_t, media_bytes=None, media_mime=None, **kwargs):
+            captured["user_t"] = user_t
+            captured["bytes"] = media_bytes
+            captured["mime"] = media_mime
+            return (
+                "[mood:playful] Qorong'ida turgan o'zimni yubordim — biroz sirli chiqqan deb o'yladim дедим-да.\n"
+                "<media_note>Qorong'i fonda sirli qarab turgan qiz</media_note>"
+            )
+
+        stub.generate_reply.side_effect = fake_gen
+        self.engine.gemini = stub
+        res = self.engine.reply_rich(
+            99,
+            "Diyor",
+            "Nima tawadin tentak",
+            chat_id=99,
+            turns_since_sticker=4,
+            reply_media_bytes=b"fake_webm",
+            reply_media_mime="video/webm",
+            reply_media_kind="sticker",
+            reply_media_self_sent=True,
+            reply_media_file_id="fid_ada_1",
+        )
+        self.assertEqual(captured["bytes"], b"fake_webm")
+        self.assertEqual(captured["mime"], "video/webm")
+        self.assertIn("SEN O'ZING", captured["user_t"])
+        self.assertNotIn("дедим", res.text)
+        self.assertIn("dedim-da", res.text)
+        # Should NOT auto-send a second sticker when the user asks what was sent
+        self.assertIsNone(res.sticker_tag)
+        # Visual description cached back onto stickers table permanently
+        self.assertEqual(res.reply_media_note, "Qorong'i fonda sirli qarab turgan qiz")
+        saved = self.engine.get_sticker_by_file_id("fid_ada_1")
+        self.assertIsNotNone(saved)
+        assert saved is not None
+        self.assertEqual(saved["description"], "Qorong'i fonda sirli qarab turgan qiz")
+        # User history keeps clean user text
+        hist = self.engine.memory.get_recent_messages(99, limit=2, chat_id=99)
+        self.assertEqual(hist[0]["text"], "Nima tawadin tentak")
+
+        # 4. Zanslab JPEG-frame fallback when video/GIF fails on primary provider
+        stub_fail = MagicMock()
+        stub_fail.model = "gemini-3.5-flash-lite"
+        stub_fail.generate_reply.return_value = None
+        stub_zan = MagicMock()
+        stub_zan.model = "de/deepseek-v4-flash-vision-exp"
+        stub_zan.generate_reply.return_value = "[mood:confident] Kadrda qiz ko'rindi."
+        self.engine.gemini = stub_fail
+        self.engine.zanslab = stub_zan
+        with patch("ai_engine.engine.build_sticker_grid_jpeg", return_value=b"\xff\xd8jpegframe"):
+            txt, prov = self.engine._llm_generate_reply(
+                "sys", [], "nima bu?", media_bytes=b"webmdata", media_mime="video/webm"
+            )
+        self.assertEqual(prov, "zanslab")
+        self.assertIn("Kadrda qiz", txt or "")
+        self.assertEqual(stub_zan.generate_reply.call_args.kwargs.get("media_mime"), "image/jpeg")
+
 
 if __name__ == "__main__":
     unittest.main()

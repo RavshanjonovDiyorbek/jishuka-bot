@@ -36,19 +36,60 @@ _LEADING_ASALIM_RE = re.compile(
 )
 
 _OPENER_RE = re.compile(
-    r"^\s*(voo*y+|hm+|ee+h?|ha+a+|eh+|oho+|aha+|albatta|tushunarli)(?:[,\.\!\?\~\-\s—…]+)(.+)$",
+    r"^\s*(voo*y+|hm+|ee+h?|ha+a+|eh+|oho+|aha+|xo'sh|xosh|qiziq|albatta|tushunarli)(?:[,\.\!\?\~\-\s—…]+)(.+)$",
     re.IGNORECASE | re.DOTALL,
 )
 
 _SPACE_RE = re.compile(r"\s{2,}")
 
 
+_CYR_TO_LAT_DIGRAPHS: tuple[tuple[str, str], ...] = (
+    ("Ё", "Yo"), ("ё", "yo"),
+    ("Ю", "Yu"), ("ю", "yu"),
+    ("Я", "Ya"), ("я", "ya"),
+    ("Ш", "Sh"), ("ш", "sh"),
+    ("Ч", "Ch"), ("ч", "ch"),
+    ("Ў", "O'"), ("ў", "o'"),
+    ("Ғ", "G'"), ("ғ", "g'"),
+    ("Ц", "Ts"), ("ц", "ts"),
+    ("Щ", "Shch"), ("щ", "shch"),
+)
+
+_CYR_TO_LAT_SINGLE: dict[str, str] = {
+    "а": "a", "А": "A", "б": "b", "Б": "B", "в": "v", "В": "V", "г": "g", "Г": "G",
+    "д": "d", "Д": "D", "е": "e", "Е": "E", "ж": "j", "Ж": "J", "з": "z", "З": "Z",
+    "и": "i", "И": "I", "й": "y", "Й": "Y", "к": "k", "К": "K", "қ": "q", "Қ": "Q",
+    "л": "l", "Л": "L", "м": "m", "М": "M", "н": "n", "Н": "N", "о": "o", "О": "O",
+    "п": "p", "П": "P", "р": "r", "Р": "R", "с": "s", "С": "S", "т": "t", "Т": "T",
+    "у": "u", "У": "U", "ф": "f", "Ф": "F", "х": "x", "Х": "X", "ҳ": "h", "Ҳ": "H",
+    "ъ": "'", "Ъ": "'", "ь": "", "Ь": "", "э": "e", "Э": "E", "ы": "i", "Ы": "I",
+}
+
+_CYR_CHAR_RE = re.compile(r"[\u0400-\u04FF]")
+_LAT_CHAR_RE = re.compile(r"[A-Za-z]")
+
+
+def _transliterate_stray_cyrillic(text: str) -> str:
+    """Convert stray Cyrillic words inside a predominantly Latin Uzbek reply (e.g. 'дедим-да' -> 'dedim-da')."""
+    cyr_count = len(_CYR_CHAR_RE.findall(text))
+    if cyr_count == 0:
+        return text
+    lat_count = len(_LAT_CHAR_RE.findall(text))
+    if lat_count < 12 or lat_count < cyr_count * 2:
+        return text
+    out = text
+    for src, dst in _CYR_TO_LAT_DIGRAPHS:
+        out = out.replace(src, dst)
+    return "".join(_CYR_TO_LAT_SINGLE.get(ch, ch) for ch in out)
+
+
 def sanitize_uzbek_reply(text: str) -> str:
-    """Fix known LLM morphological glitches, Turkish ı, leaked control/audio tags, and leading filler."""
+    """Fix known LLM morphological glitches, Turkish ı, stray Cyrillic, leaked tags, and leading filler."""
     if not text:
         return ""
     cleaned = _LEAKED_CONTROL_TAG_RE.sub(" ", text)
     cleaned = cleaned.replace("ı", "i").replace("İ", "I")
+    cleaned = _transliterate_stray_cyrillic(cleaned)
     for pattern, repl in _MORPH_FIXES:
         cleaned = pattern.sub(repl, cleaned)
     cleaned = _SPACE_RE.sub(" ", cleaned).strip()

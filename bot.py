@@ -28,7 +28,7 @@ from aiohttp import web
 
 from ai_engine import JishukaEngine
 from ai_engine.dashboard import get_dashboard_token, register_dashboard_routes
-from ai_engine.engine import ReplyResult
+from ai_engine.engine import ReplyResult, is_asking_about_sent_media
 from ai_engine.knowledge import MOODS
 from ai_engine.proactive import ProactiveEngine
 from ai_engine.sticker_ai import STICKER_TAG_LABELS, classify_sticker_emoji
@@ -342,15 +342,41 @@ async def _extract_message_media(bot: Bot, message: Message) -> tuple[bytes | No
 _GROUP_ANONYMOUS_BOT_ID = 1087968824
 
 
-def _extract_reply_context(message: Message, bot_id: int) -> str:
+def _sniff_media_mime(raw: bytes, fallback_kind: str = "sticker") -> str | None:
+    """Detect Telegram sticker/GIF MIME type from raw magic bytes (returns None for gzipped .tgs)."""
+    if not raw:
+        return None
+    if raw.startswith(b"\x1f\x8b"):
+        return None  # Animated .tgs Lottie JSON cannot be passed directly to Vision
+    if raw.startswith(b"\x1a\x45\xdf\xa3"):
+        return "video/webm"
+    if len(raw) >= 12 and raw[4:8] == b"ftyp":
+        return "video/mp4"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if raw.startswith(b"RIFF") and len(raw) >= 12 and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw.startswith(b"\xff\xd8"):
+        return "image/jpeg"
+    if raw.startswith(b"\x89PNG"):
+        return "image/png"
+    return "video/mp4" if fallback_kind in {"gif", "animation"} else "image/webp"
+
+
+def _extract_reply_context(
+    message: Message,
+    bot_id: int,
+    sticker_lookup: Any = None,
+) -> str:
     """Summarize the message being replied to so the LLM keeps exact conversational context."""
     rep = message.reply_to_message
     if rep is None:
         return ""
+    is_bot_msg = bool(rep.from_user and rep.from_user.id == bot_id)
     if getattr(rep, "is_automatic_forward", False) and rep.sender_chat:
         who = f"Kanal posti ({rep.sender_chat.title or 'kanal'})"
-    elif rep.from_user and rep.from_user.id == bot_id:
-        who = "Jishuka"
+    elif is_bot_msg:
+        who = "SEN O'ZING (Jishuka)"
     elif rep.from_user:
         who = rep.from_user.first_name or "Foydalanuvchi"
     elif rep.sender_chat:
@@ -362,8 +388,23 @@ def _extract_reply_context(message: Message, bot_id: int) -> str:
     media_label = ""
     if rep.photo:
         media_label = "[Rasm]"
-    elif rep.animation:
-        media_label = "[GIF]"
+    elif rep.animation or rep.sticker:
+        is_anim = rep.animation is not None
+        kind_uz = "GIF" if is_anim else "stiker"
+        emoji = (rep.sticker.emoji or "") if rep.sticker else ""
+        meta = sticker_lookup(message.chat.id, rep) if sticker_lookup else None
+        if meta and (meta.get("is_self_sent") or is_bot_msg):
+            parts = [f"kayfiyat: {meta['tag']}"] if meta.get("tag") else []
+            if meta.get("description"):
+                parts.append(f"ichida: {meta['description']}")
+            detail = f" ({', '.join(parts)})" if parts else ""
+            emo_part = f" {emoji}" if emoji else ""
+            return f"SEN O'ZING (Jishuka) yuborgan {kind_uz}{emo_part}{detail}"
+        if meta and meta.get("description"):
+            emo_part = f" {emoji}" if emoji else ""
+            media_label = f"[{kind_uz.capitalize()}{emo_part} | ichida: {meta['description']}]"
+        else:
+            media_label = f"[{kind_uz.capitalize()} {emoji}]".strip()
     elif rep.video_note:
         media_label = "[Video xabar]"
     elif rep.video:
@@ -372,8 +413,6 @@ def _extract_reply_context(message: Message, bot_id: int) -> str:
         media_label = "[Ovozli xabar]"
     elif rep.audio:
         media_label = "[Audio]"
-    elif rep.sticker:
-        media_label = f"[Stiker {rep.sticker.emoji or ''}]".strip()
     elif rep.document:
         media_label = f"[Fayl: {rep.document.file_name or 'hujjat'}]"
 
@@ -531,8 +570,32 @@ async def main() -> None:
     sticker_cooldown_by_chat: dict[int, int] = {}
     turns_since_sticker_by_chat: dict[int, int] = {}
     last_voice_sent_by_chat: dict[int, bool] = {}
+    sent_stickers_by_msg: dict[tuple[int, int], dict[str, Any]] = {}
+    last_sent_sticker_by_chat: dict[int, dict[str, Any]] = {}
     recent_bot_active_threads: dict[tuple[int, int], float] = {}
     _ACTIVE_THREAD_TTL = 300.0
+
+    def _lookup_sticker_meta(chat_id: int, rep: Message) -> dict[str, Any] | None:
+        cached = sent_stickers_by_msg.get((chat_id, rep.message_id))
+        if cached:
+            return dict(cached)
+        fid = ""
+        mtype = "sticker"
+        if rep.sticker:
+            fid = rep.sticker.file_id
+            mtype = "sticker"
+        elif rep.animation:
+            fid = rep.animation.file_id
+            mtype = "animation"
+        if not fid:
+            return None
+        row = engine.get_sticker_by_file_id(fid)
+        is_self = bool(rep.from_user and rep.from_user.id == bot_id)
+        if row:
+            return {**row, "is_self_sent": is_self}
+        if is_self:
+            return {"file_id": fid, "media_type": mtype, "tag": "", "description": "", "is_self_sent": True}
+        return None
 
     def _thread_key(message: Message) -> tuple[int, int]:
         tid = getattr(message, "message_thread_id", None) or 0
@@ -723,27 +786,50 @@ async def main() -> None:
             if sticker_item:
                 mtype = str(sticker_item.get("media_type") or "sticker")
                 try:
+                    sent_st_msg: Message | None = None
                     if mtype == "animation":
-                        if is_group:
+                        sent_st_msg = (
                             await message.reply_animation(sticker_item["file_id"])
-                        else:
-                            await message.answer_animation(sticker_item["file_id"])
+                            if is_group
+                            else await message.answer_animation(sticker_item["file_id"])
+                        )
                     else:
-                        if is_group:
+                        sent_st_msg = (
                             await message.reply_sticker(sticker_item["file_id"])
-                        else:
-                            await message.answer_sticker(sticker_item["file_id"])
+                            if is_group
+                            else await message.answer_sticker(sticker_item["file_id"])
+                        )
                     sent_sticker_now = True
+                    st_desc = str(sticker_item.get("description") or "")
+                    thumb_fid = ""
+                    if sent_st_msg and sent_st_msg.sticker:
+                        st_thumb = getattr(sent_st_msg.sticker, "thumbnail", None) or getattr(sent_st_msg.sticker, "thumb", None)
+                        if st_thumb and getattr(st_thumb, "file_id", None):
+                            thumb_fid = str(st_thumb.file_id)
+                    sent_meta: dict[str, Any] = {
+                        "file_id": str(sticker_item["file_id"]),
+                        "thumb_file_id": thumb_fid,
+                        "media_type": mtype,
+                        "tag": str(result.sticker_tag),
+                        "description": st_desc,
+                        "is_self_sent": True,
+                        "ts": time.monotonic(),
+                        "message_id": sent_st_msg.message_id if sent_st_msg else 0,
+                    }
+                    last_sent_sticker_by_chat[chat_id] = sent_meta
+                    if sent_st_msg and sent_st_msg.message_id:
+                        sent_stickers_by_msg[(chat_id, sent_st_msg.message_id)] = sent_meta
+                        if len(sent_stickers_by_msg) > 250:
+                            oldest_key = next(iter(sent_stickers_by_msg))
+                            sent_stickers_by_msg.pop(oldest_key, None)
                     if allow_bg_memory and bg_uid:
-                        asyncio.create_task(
-                            asyncio.to_thread(
-                                engine.record_sent_sticker,
-                                bg_uid,
-                                chat_id,
-                                result.sticker_tag,
-                                mtype,
-                                str(sticker_item.get("description") or ""),
-                            )
+                        await asyncio.to_thread(
+                            engine.record_sent_sticker,
+                            bg_uid,
+                            chat_id,
+                            result.sticker_tag,
+                            mtype,
+                            st_desc,
                         )
                 except Exception as err:
                     logger.warning(
@@ -788,11 +874,70 @@ async def main() -> None:
         is_group = _is_group_chat(last_msg)
         voice_mode = engine.get_setting("voice_mode", cfg.voice_mode)
         reply_ctx = ""
+        reply_media_bytes: bytes | None = None
+        reply_media_mime: str | None = None
+        reply_media_kind = ""
+        reply_media_self_sent = False
+        reply_media_file_id = ""
+        asking_media = is_asking_about_sent_media(combined_text)
+
+        replied_media_msg: Message | None = None
         for msg_item in reversed(messages):
-            candidate = _extract_reply_context(msg_item, bot_id)
-            if candidate:
-                reply_ctx = candidate
+            candidate = await asyncio.to_thread(
+                _extract_reply_context, msg_item, bot_id, _lookup_sticker_meta
+            )
+            rep_item = msg_item.reply_to_message
+            if rep_item is not None and (rep_item.sticker is not None or rep_item.animation is not None):
+                replied_media_msg = rep_item
+                if candidate:
+                    reply_ctx = candidate
                 break
+            if candidate and not reply_ctx:
+                reply_ctx = candidate
+
+        if replied_media_msg is not None:
+            rm_meta = await asyncio.to_thread(_lookup_sticker_meta, last_msg.chat.id, replied_media_msg)
+            reply_media_self_sent = bool(
+                (replied_media_msg.from_user and replied_media_msg.from_user.id == bot_id)
+                or (rm_meta and rm_meta.get("is_self_sent"))
+            )
+            reply_media_kind = "gif" if replied_media_msg.animation is not None else "sticker"
+            reply_media_file_id = (
+                replied_media_msg.animation.file_id
+                if replied_media_msg.animation is not None
+                else (replied_media_msg.sticker.file_id if replied_media_msg.sticker is not None else "")
+            )
+            if not (rm_meta and rm_meta.get("description")) or asking_media:
+                mb, mm, _, _ = await _extract_message_media(bot, replied_media_msg)
+                if mb and mm:
+                    reply_media_bytes = mb
+                    reply_media_mime = mm
+        elif asking_media:
+            last_st = last_sent_sticker_by_chat.get(last_msg.chat.id)
+            if (
+                last_st
+                and (time.monotonic() - float(last_st.get("ts") or 0.0)) <= 600.0
+                and turns_since_sticker_by_chat.get(last_msg.chat.id, 99) <= 2
+            ):
+                reply_media_self_sent = True
+                reply_media_kind = "gif" if last_st.get("media_type") == "animation" else "sticker"
+                reply_media_file_id = str(last_st.get("file_id") or "")
+                kind_uz = "GIF" if reply_media_kind == "gif" else "stiker"
+                parts = [f"kayfiyat: {last_st['tag']}"] if last_st.get("tag") else []
+                if last_st.get("description"):
+                    parts.append(f"ichida: {last_st['description']}")
+                detail = f" ({', '.join(parts)})" if parts else ""
+                if not reply_ctx:
+                    reply_ctx = f"SEN O'ZING (Jishuka) hozirgina yuborgan {kind_uz}{detail}"
+                if reply_media_file_id:
+                    raw_last = await _download_tg_bytes(bot, reply_media_file_id, "LastSentMedia")
+                    sniffed = _sniff_media_mime(raw_last, reply_media_kind) if raw_last else None
+                    if not sniffed and last_st.get("thumb_file_id"):
+                        raw_last = await _download_tg_bytes(bot, str(last_st["thumb_file_id"]), "LastSentThumb")
+                        sniffed = _sniff_media_mime(raw_last, "sticker") if raw_last else None
+                    if raw_last and sniffed:
+                        reply_media_bytes = raw_last
+                        reply_media_mime = sniffed
 
         try:
             stop_typing = asyncio.Event()
@@ -811,11 +956,25 @@ async def main() -> None:
                     reply_ctx,
                     last_voice_sent_by_chat.get(last_msg.chat.id, False),
                     turns_since_sticker_by_chat.get(last_msg.chat.id, 0),
+                    reply_media_bytes,
+                    reply_media_mime,
+                    reply_media_kind,
+                    reply_media_self_sent,
+                    reply_media_file_id,
                 )
             finally:
                 stop_typing.set()
                 with suppress(Exception):
                     await typing_task
+
+            if result.reply_media_note and reply_media_file_id:
+                last_st = last_sent_sticker_by_chat.get(last_msg.chat.id)
+                if last_st and last_st.get("file_id") == reply_media_file_id:
+                    last_st["description"] = result.reply_media_note
+                if replied_media_msg is not None:
+                    cached_st = sent_stickers_by_msg.get((last_msg.chat.id, replied_media_msg.message_id))
+                    if cached_st:
+                        cached_st["description"] = result.reply_media_note
 
             await _send_jishuka_reply(last_msg, result, is_group, eff_user_id=eff_uid)
         except Exception:
@@ -831,12 +990,12 @@ async def main() -> None:
         profile = await asyncio.to_thread(engine.get_profile, message.from_user.id, tg_name)
         if profile["is_owner"]:
             await message.answer(
-                f"Voy, keldingmi, {profile['name']}? ❤️ Men seni kutib o'tirgandim-ku!\n"
-                "Matn, rasm yoki ovoz yuborsang hammasini tushunaman. Buyruqlar: /help",
+                f"Nihoyat keldingmi, {profile['name']}. Kutilganidan ozgina kechikding... lekin mayli ❤️\n"
+                "Matn, rasm yoki ovoz yubor — hammasini ko'raman. Buyruqlar: /help",
             )
             return
         await message.answer(
-            f"Salom, {profile['name']}! Men Jishukaman 😉\n"
+            f"Salom, {profile['name']}. Men Jishukaman. Qolganini vaqt ko'rsatadi.\n"
             "Buyruqlar ro'yxati uchun /help yoz.",
         )
 
@@ -965,7 +1124,7 @@ async def main() -> None:
             label = MOODS[mood_key]["label"]
             await callback.answer("Kayfiyat yangilandi!")
             if callback.message:
-                await callback.message.edit_text(f"Xo'p bo'ladi! Endi kayfiyatim: **{label}** ✨", parse_mode="Markdown")
+                await callback.message.edit_text(f"Kelishdik. Endi kayfiyatim: **{label}**", parse_mode="Markdown")
         else:
             await callback.answer("Noma'lum kayfiyat.", show_alert=True)
 
@@ -980,7 +1139,7 @@ async def main() -> None:
         new_state = "off" if currently_on else "on"
         engine.set_setting("voice_enabled", new_state)
         if new_state == "on":
-            await message.answer("🎙️ Ovozli javoblar **yoqildi**! Endi senga ovozim bilan javob beraman~", parse_mode="Markdown")
+            await message.answer("🎙️ Ovozli javoblar **yoqildi**. Kerak paytda ovozimni eshitasan.", parse_mode="Markdown")
         else:
             await message.answer("🔇 Ovozli javoblar **o'chirildi** (faqat matn yuboraman).", parse_mode="Markdown")
 
@@ -1571,7 +1730,7 @@ async def main() -> None:
         if not await _check_access(message, engine) or not message.from_user:
             return
         await asyncio.to_thread(engine.reset, message.from_user.id)
-        await message.answer("Xotiram tozalandi! Qani, boshidan tanishamiz — salom! ✨")
+        await message.answer("Xotiram tozalandi. Boshidan boshlaymiz... salom.")
 
     async def _run_draw_command(message: Message, prompt_text: str, ref_photo_obj: Any = None) -> None:
         if not prompt_text.strip():
@@ -1819,7 +1978,7 @@ async def main() -> None:
             return
         joined_str = ", ".join(names)
         await message.answer(
-            f"Xush kelibsan, {joined_str}! 👋 Men Jishukaman. Gaplashmoqchi bo'lsang ismimni aytaver 😉"
+            f"Xush kelibsan, {joined_str}. Men Jishukaman. Kerak bo'lsam, ismimni aytarsan."
         )
 
     @dp.message(F.photo)
@@ -1856,7 +2015,7 @@ async def main() -> None:
                 is_group,
                 voice_mode,
                 media_kind,
-                _extract_reply_context(message, bot_id),
+                _extract_reply_context(message, bot_id, sticker_lookup=_lookup_sticker_meta),
                 last_voice_sent_by_chat.get(message.chat.id, False),
                 turns_since_sticker_by_chat.get(message.chat.id, 0),
             )
@@ -1936,7 +2095,7 @@ async def main() -> None:
                 is_group,
                 voice_mode,
                 media_kind,
-                _extract_reply_context(message, bot_id),
+                _extract_reply_context(message, bot_id, sticker_lookup=_lookup_sticker_meta),
                 last_voice_sent_by_chat.get(message.chat.id, False),
                 turns_since_sticker_by_chat.get(message.chat.id, 0),
             )
@@ -1989,7 +2148,7 @@ async def main() -> None:
                 is_group,
                 voice_mode,
                 media_kind,
-                _extract_reply_context(message, bot_id),
+                _extract_reply_context(message, bot_id, sticker_lookup=_lookup_sticker_meta),
                 last_voice_sent_by_chat.get(message.chat.id, False),
                 turns_since_sticker_by_chat.get(message.chat.id, 0),
             )
@@ -2156,7 +2315,7 @@ async def main() -> None:
                     is_group,
                     voice_mode,
                     "sticker",
-                    _extract_reply_context(message, bot_id),
+                    _extract_reply_context(message, bot_id, sticker_lookup=_lookup_sticker_meta),
                     last_voice_sent_by_chat.get(message.chat.id, False),
                     turns_since_sticker_by_chat.get(message.chat.id, 0),
                 )
@@ -2169,7 +2328,7 @@ async def main() -> None:
                     message.chat.id,
                     is_group,
                     voice_mode,
-                    _extract_reply_context(message, bot_id),
+                    _extract_reply_context(message, bot_id, sticker_lookup=_lookup_sticker_meta),
                     last_voice_sent_by_chat.get(message.chat.id, False),
                     turns_since_sticker_by_chat.get(message.chat.id, 0),
                 )
@@ -2225,7 +2384,7 @@ async def main() -> None:
                     is_group,
                     voice_mode,
                     "pdf",
-                    _extract_reply_context(message, bot_id),
+                    _extract_reply_context(message, bot_id, sticker_lookup=_lookup_sticker_meta),
                     last_voice_sent_by_chat.get(message.chat.id, False),
                     turns_since_sticker_by_chat.get(message.chat.id, 0),
                 )
@@ -2244,7 +2403,7 @@ async def main() -> None:
                     message.chat.id,
                     is_group,
                     voice_mode,
-                    _extract_reply_context(message, bot_id),
+                    _extract_reply_context(message, bot_id, sticker_lookup=_lookup_sticker_meta),
                     last_voice_sent_by_chat.get(message.chat.id, False),
                     turns_since_sticker_by_chat.get(message.chat.id, 0),
                 )

@@ -388,12 +388,12 @@ _LORE_PHONETICS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 MOOD_VOICE_SETTINGS: dict[str, dict[str, Any]] = {
-    "playful": {"stability": 0.62, "similarity_boost": 0.85, "style": 0.10, "use_speaker_boost": True},
-    "warm": {"stability": 0.68, "similarity_boost": 0.85, "style": 0.06, "use_speaker_boost": True},
-    "flirty": {"stability": 0.64, "similarity_boost": 0.85, "style": 0.08, "use_speaker_boost": True},
-    "confident": {"stability": 0.66, "similarity_boost": 0.85, "style": 0.08, "use_speaker_boost": True},
-    "battle": {"stability": 0.62, "similarity_boost": 0.85, "style": 0.12, "use_speaker_boost": True},
-    "annoyed": {"stability": 0.66, "similarity_boost": 0.85, "style": 0.05, "use_speaker_boost": True},
+    "playful": {"stability": 0.68, "similarity_boost": 0.86, "style": 0.06, "use_speaker_boost": True},
+    "warm": {"stability": 0.72, "similarity_boost": 0.86, "style": 0.05, "use_speaker_boost": True},
+    "flirty": {"stability": 0.70, "similarity_boost": 0.86, "style": 0.06, "use_speaker_boost": True},
+    "confident": {"stability": 0.72, "similarity_boost": 0.86, "style": 0.05, "use_speaker_boost": True},
+    "battle": {"stability": 0.68, "similarity_boost": 0.86, "style": 0.08, "use_speaker_boost": True},
+    "annoyed": {"stability": 0.74, "similarity_boost": 0.86, "style": 0.04, "use_speaker_boost": True},
 }
 
 _MODEL_FALLBACK_CHAIN = ("eleven_v4", "eleven_v4_turbo", "eleven_v3", "eleven_flash_v2_5", "eleven_multilingual_v2")
@@ -412,15 +412,15 @@ _CYR_LOANWORD_FIXES: list[tuple[re.Pattern[str], Any]] = [
 ]
 
 GEMINI_VOICES: list[tuple[str, str]] = [
-    ("Aoede", "Tiniq, xotirjam va tabiiy qiz ovozi"),
-    ("Despina", "Mayin, iliq telefon ovozi"),
-    ("Leda", "Samimiy va erka qiz"),
-    ("Kore", "Iliq va ishonchli qiz"),
-    ("Zephyr", "Yengil va sho'x qiz"),
+    ("Aoede", "Vazmin, tiniq va sirli ovoz"),
+    ("Despina", "Mayin, past ohangli telefon ovozi"),
+    ("Leda", "Sokin va nazokatli ovoz"),
+    ("Kore", "Sovuqqon va ishonchli ovoz"),
+    ("Zephyr", "Yengil, ammo bosiq ovoz"),
 ]
 
 KOTIB_VOICES: list[tuple[str, str]] = [
-    ("Laylo", "Toshkentlik jonli qiz ovozi"),
+    ("Laylo", "Toshkentlik vazmin qiz ovozi"),
     ("Dilnoza", "Mayin o'zbek qizi"),
     ("Malika", "Tiniq o'zbek qizi"),
     ("Madina", "Iliq o'zbek qizi"),
@@ -428,21 +428,21 @@ KOTIB_VOICES: list[tuple[str, str]] = [
 ]
 
 MOOD_VOCAL_DIRECTIONS: dict[str, str] = {
-    "playful": "Quick, cheeky, genuinely amused and teasing — audible real smile, brisk lively tempo on the opening question, then a playful drop at the end",
-    "flirty": "Warm, close-mic affectionate softness — unhurried, tender, dropping lower and quieter on the final words",
-    "warm": "Sincere, caring, relaxed and attentive — warm everyday empathy with natural pitch movement",
-    "confident": "Crisp, upbeat, self-assured and energetic — lively pace, bright natural conviction",
-    "battle": "Fast, fiery, bold and excited — sharp focus and high spontaneous energy",
-    "annoyed": "Cool, dry, slightly unimpressed pout — ZERO smile, shorter pauses, crisp matter-of-fact tone",
+    "playful": "Cool, velvety, subtly amused half-smile — unhurried, poised, sly teasing undertone without giggling, calm downward finish",
+    "flirty": "Low, composed, close-mic enigmatic warmth — unhurried, silky, restrained intimacy with quiet confident phrasing",
+    "warm": "Rare, understated, genuinely caring calmness — soft low register, steady tempo, zero saccharine or announcer energy",
+    "confident": "Poised, sharp, self-possessed and cool — crisp deliberate articulation, unbothered calm conviction",
+    "battle": "Focused, razor-sharp, ice-cool urgency — tight controlled pacing, calm commanding authority",
+    "annoyed": "Icy, dry, utterly unbothered sarcasm — ZERO smile, clipped cool pauses, measured sharp finality",
 }
 
 MOOD_PROSODY_PROFILES: dict[str, str] = {
-    "playful": "Speak at ~1.08x brisk natural pace with a light spontaneous smile and gentle rising pitch on teasing questions.",
-    "warm": "Speak at ~0.93x calm unhurried pace in a soft chest register with warm empathy and gentle downward endings — ZERO announcer energy.",
-    "flirty": "Speak at ~0.90x close-mic intimate softness with relaxed, slightly breathy low-volume sentence endings.",
-    "confident": "Speak at ~1.04x crisp, grounded pace with bright natural conviction and clear articulation.",
-    "battle": "Speak at ~1.10x energetic, focused pace with crisp spontaneous urgency.",
-    "annoyed": "Speak at ~0.96x cool, dry pouting pace with ZERO smile, clipped ends, and brief crisp pauses.",
+    "playful": "Speak at ~0.95x composed, velvety pace with a faint sly half-smile — NEVER giggly or hyper; let teasing lines settle softly downward.",
+    "warm": "Speak at ~0.90x calm, unhurried low chest register with rare, restrained sincerity and gentle quiet endings — ZERO announcer energy.",
+    "flirty": "Speak at ~0.88x close-mic silky, mysterious softness with deliberate breaths and low, assured sentence endings.",
+    "confident": "Speak at ~0.96x poised, crisp, unbothered pace with cool authority and effortless clarity.",
+    "battle": "Speak at ~1.02x sharp, ice-cool focused pace — controlled, decisive, never frantic or loud.",
+    "annoyed": "Speak at ~0.93x dry, icy, matter-of-fact pace with ZERO smile, subtle clipped phrasing, and cool deliberate pauses.",
 }
 
 # Telephone-acoustics DSP chain: gentle smartphone mic warmth without metallic boost or over-compression
@@ -1466,11 +1466,11 @@ class GeminiTTS:
         return (
             "Read ONLY the Uzbek lines under #### TRANSCRIPT. Never read headers or directions aloud.\n\n"
             "# AUDIO PROFILE\n"
-            "21-year-old native Tashkent Uzbek girl recording a spontaneous Telegram voice note. Expressive, genuinely alive human voice — never an announcer, never a robot, never monotonous.\n\n"
+            "21-year-old native Tashkent Uzbek woman with a poised, enigmatic, cool-headed femme-fatale demeanor (Ada Wong archetype). Calm, velvety low-medium voice — understated confidence, never bubbly, never giggly, never an announcer or a robot.\n\n"
             "## THE SCENE\n"
-            f"Real-life spontaneous voice message on a smartphone for {target_name}. Natural human energy that reacts to the actual meaning of each sentence.\n\n"
+            f"Unrushed, composed late-evening smartphone voice note for {target_name}. She speaks effortlessly, slightly detached yet observant, letting every word carry quiet weight.\n\n"
             "### DIRECTOR'S NOTES\n"
-            f"- Real Human Dynamics & Prosody: {mood_dir}{dyn_suffix} Let energy shift naturally BETWEEN phrases (brief breath at '—' or '...', never stiff announcer stops).\n"
+            f"- Real Human Dynamics & Prosody: {mood_dir}{dyn_suffix} Use subtle, natural pauses at '—' or '...' — poised and controlled, never hyper or stiff.\n"
             "- Authentic Uzbek Phonetics: Syllable-timed Tashkent Uzbek rhythm. Keep short crisp Uzbek 'i' vowels (never stretch 'asalim' into 'asaliym'). Pronounce hyphenated 'man-ga' and 'san-ga' smoothly as single Uzbek words /mɑnɡɑ/ and /sɑnɡɑ/ with a soft voiced 'g'. Use unaspirated 't', 'p', 'k' and deep uvular 'q' and 'gʻ'.\n\n"
             "#### TRANSCRIPT\n"
             f"{transcript}"
